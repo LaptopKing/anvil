@@ -4,7 +4,7 @@
 
 # Anvil
 
-A Discord bot and SQLite work queue for CLI coding agents (`agy`, `claude`, `codex`, or any custom command). You drop an idea into `#ideas`, watch progress in `#work-log`, approve each stage in `#approvals`, and review separate improvement proposals in `#proposals`.
+A Discord bot and SQLite work queue for CLI coding agents (`agy`, `claude`, `codex`, or any custom command). You drop an idea into `#ideas`, track per-idea stages in `#progress`, watch logs in `#work-log`, approve each stage in `#approvals`, and review separate improvement proposals in `#proposals`.
 
 ## Channels
 
@@ -37,7 +37,7 @@ Set `AGENT_HARNESS` in `.env` to pick which CLI runs your queue:
 ## Setup
 
 1. Create a Discord application and bot in the Discord Developer Portal. Enable **Message Content Intent**.
-2. Create four channels in your server: `#ideas`, `#work-log`, `#approvals`, and `#proposals`.
+2. Create five channels in your server: `#ideas`, `#progress`, `#work-log`, `#approvals`, and `#proposals`.
 3. Install dependencies and copy `.env.example` to `.env`:
 
 ```bash
