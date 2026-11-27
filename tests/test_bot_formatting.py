@@ -1,0 +1,69 @@
+import os
+import unittest
+from unittest.mock import patch
+
+import discord
+
+# Provide dummy env vars before importing bot module-level config
+os.environ.setdefault("DISCORD_BOT_TOKEN", "test-token")
+os.environ.setdefault("IDEAS_CHANNEL_ID", "1")
+os.environ.setdefault("WORK_LOG_CHANNEL_ID", "2")
+os.environ.setdefault("APPROVALS_CHANNEL_ID", "3")
+os.environ.setdefault("PROPOSALS_CHANNEL_ID", "4")
+
+from bot import EMBED_DESC_LIMIT, build_output_payload, format_progress_embed
+from db import Job
+
+
+class TestBotFormatting(unittest.TestCase):
+    def _sample_job(self, stage: str = "build", status: str = "running") -> Job:
+        return Job(
+            id=7,
+            idea="PlainTape companion app",
+            stage=stage,
+            status=status,
+            work_dir="/home/strider/projects/plaintape",
+            last_output="",
+            created_at="2026-11-27T00:00:00+00:00",
+            updated_at="2026-11-27T00:00:00+00:00",
+        )
+
+    def test_progress_embed_shows_bar_and_stages(self) -> None:
+        embed = format_progress_embed(self._sample_job("build", "running"), elapsed_s=75, note="Running tests")
+        self.assertEqual(embed.title, "Job #7 Progress")
+        assert embed.description is not None
+        self.assertIn("`[■■□□]` 2/4", embed.description)
+        self.assertIn("01m 15s", embed.description)
+        self.assertIn("Running tests", embed.description)
+
+    def test_output_payload_renders_markdown_without_code_fence(self) -> None:
+        embed, attachment = build_output_payload(
+            title="Job #7 finished",
+            header="**Dir:** `/tmp/demo`",
+            output="### Summary\n\n- **Price:** EUR 19/mo",
+            color=discord.Color.orange(),
+        )
+        self.assertIsNone(attachment)
+        assert embed.description is not None
+        self.assertIn("### Summary", embed.description)
+        self.assertNotIn("```", embed.description)
+
+    def test_output_payload_attaches_markdown_file_when_long(self) -> None:
+        long_text = "\n".join(f"- Line {i}: detail" for i in range(400))
+        embed, attachment = build_output_payload(
+            title="Long output",
+            header="**Dir:** `/tmp/demo`",
+            output=long_text,
+            color=discord.Color.orange(),
+            filename="full.md",
+        )
+        self.assertIsNotNone(attachment)
+        assert attachment is not None
+        self.assertEqual(attachment.filename, "full.md")
+        assert embed.description is not None
+        self.assertLessEqual(len(embed.description), 4096)
+        self.assertIn("full.md", embed.description)
+
+
+if __name__ == "__main__":
+    unittest.main()

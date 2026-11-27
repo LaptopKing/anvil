@@ -20,6 +20,7 @@ class Job:
     last_output: str
     created_at: str
     updated_at: str
+    progress_message_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -63,10 +64,17 @@ class QueueDB:
                     work_dir TEXT NOT NULL,
                     last_output TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    progress_message_id INTEGER
                 )
                 """
             )
+            cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(jobs)").fetchall()
+            }
+            if "progress_message_id" not in cols:
+                conn.execute("ALTER TABLE jobs ADD COLUMN progress_message_id INTEGER")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS proposals (
@@ -93,6 +101,7 @@ class QueueDB:
             last_output=row["last_output"],
             created_at=row["created_at"],
             updated_at=row["updated_at"],
+            progress_message_id=row["progress_message_id"],
         )
 
     @staticmethod
@@ -145,6 +154,13 @@ class QueueDB:
                 "SELECT * FROM jobs WHERE id = ?", (row["id"],)
             ).fetchone()
         return self._row_to_job(updated)
+
+    def set_progress_message_id(self, job_id: int, message_id: int) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE jobs SET progress_message_id = ?, updated_at = ? WHERE id = ?",
+                (message_id, _now(), job_id),
+            )
 
     def mark_awaiting_approval(self, job_id: int, output: str) -> None:
         with self._connect() as conn:

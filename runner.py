@@ -7,6 +7,8 @@ import json
 import os
 import platform
 import shlex
+import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -202,7 +204,11 @@ def build_proposal_command(
     )
 
 
-async def run_stage(job: Job) -> tuple[bool, str]:
+async def run_stage(
+    job: Job,
+    on_progress: Callable[[float, str], Awaitable[None]] | None = None,
+    progress_interval: float = 8.0,
+) -> tuple[bool, str]:
     """Run the configured agent harness for the given job's current stage."""
     work_dir = Path(job.work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -218,9 +224,49 @@ async def run_stage(job: Job) -> tuple[bool, str]:
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    stdout, stderr = await proc.communicate()
-    out_text = stdout.decode("utf-8", errors="replace").strip()
-    err_text = stderr.decode("utf-8", errors="replace").strip()
+
+    out_lines: list[str] = []
+    err_lines: list[str] = []
+    last_line = ""
+    start = time.monotonic()
+
+    async def _read_stream(stream: asyncio.StreamReader | None, target: list[str]) -> None:
+        nonlocal last_line
+        if stream is None:
+            return
+        while True:
+            raw = await stream.readline()
+            if not raw:
+                break
+            line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+            target.append(line)
+            stripped = line.strip()
+            if stripped:
+                last_line = stripped
+
+    async def _heartbeat() -> None:
+        if on_progress is None:
+            return
+        while proc.returncode is None:
+            await asyncio.sleep(progress_interval)
+            if proc.returncode is not None:
+                break
+            await on_progress(time.monotonic() - start, last_line)
+
+    hb_task = asyncio.create_task(_heartbeat())
+    await asyncio.gather(
+        _read_stream(proc.stdout, out_lines),
+        _read_stream(proc.stderr, err_lines),
+    )
+    await proc.wait()
+    hb_task.cancel()
+    try:
+        await hb_task
+    except asyncio.CancelledError:
+        pass
+
+    out_text = "\n".join(out_lines).strip()
+    err_text = "\n".join(err_lines).strip()
 
     if proc.returncode != 0:
         combined = "\n".join(part for part in (out_text, err_text) if part)

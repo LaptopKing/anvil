@@ -11,8 +11,9 @@ A Discord bot and SQLite work queue for CLI coding agents (`agy`, `claude`, `cod
 | Channel | What happens there |
 | --- | --- |
 | `#ideas` | You post an idea or task. Anvil creates a folder in `PROJECTS_ROOT` and starts `demand`. |
+| `#progress` | One live-updated progress bar per idea (`[■■□□] 2/4`), stage checklist, and elapsed time. |
 | `#work-log` | Online/offline notices and live start, failure, and completion updates. |
-| `#approvals` | Stage gate for your queued jobs. Nothing advances until you click **Approve**. |
+| `#approvals` | Stage gate for your queued jobs. Renders Markdown natively and attaches `.md` files when long. |
 | `#proposals` | Separate gate for read-only improvement suggestions. Click **Approve Proposal** to queue an `iterate` job, or type `!scan` to run a check now. |
 
 ## Stages
@@ -53,6 +54,7 @@ IDEAS_CHANNEL_ID=
 WORK_LOG_CHANNEL_ID=
 APPROVALS_CHANNEL_ID=
 PROPOSALS_CHANNEL_ID=
+PROGRESS_CHANNEL_ID=
 OWNER_USER_ID=
 
 # Leave blank to use ~/projects on Linux or ~/Projects on macOS and Windows
