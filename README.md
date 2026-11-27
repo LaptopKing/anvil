@@ -10,7 +10,7 @@ A Discord bot and SQLite work queue for CLI coding agents (`agy`, `claude`, `cod
 
 | Channel | What happens there |
 | --- | --- |
-| `#ideas` | You post an idea or task. Anvil creates a folder in `PROJECTS_ROOT` and starts `demand`. |
+| `#ideas` | You post an idea, task, or attached images (screenshots, UI mockups, sketches—with or without text). Anvil saves images to `.anvil-attachments/` and starts `demand`. |
 | `#progress` | One live-updated progress bar per idea (`[■■□□] 2/4`), stage checklist, and elapsed time. |
 | `#work-log` | Online/offline notices and live start, failure, and completion updates. |
 | `#approvals` | Stage gate for your queued jobs. Renders Markdown natively and attaches `.md` files when long. |
@@ -20,10 +20,17 @@ A Discord bot and SQLite work queue for CLI coding agents (`agy`, `claude`, `cod
 
 Each queued job runs in its own folder under `PROJECTS_ROOT` (`~/projects` on Linux, `~/Projects` on macOS and Windows by default) and stops for your approval after each step:
 
-1. `demand` — checks real complaints, competitors, and pricing; writes `DEMAND.md` and `landing/index.html`.
+1. `demand` — enforces software-only (no physical hardware or inventory), checks real complaints, competitor prices, and where to find the first 10 buyers, then writes `DEMAND.md` and `landing/index.html`.
 2. `build` — builds the MVP, wires Paddle or Stripe test mode, and runs tests.
 3. `content` — writes high-intent search and comparison pages with JSON-LD schema.
 4. `iterate` — implements feedback or an approved proposal from `#proposals`.
+
+## Image Prompts
+
+You can attach `.png`, `.jpg`, `.jpeg`, `.webp`, or `.gif` images to any message in `#ideas` (or send an image by itself without text):
+
+- Anvil downloads the files into `<project>/.anvil-attachments/` and adds their local paths to the prompt.
+- Useful for UI mockups, competitor screenshots, error screenshots, or whiteboard sketches you want the agent to inspect before writing code.
 
 ## Agent Harnesses
 
