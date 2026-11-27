@@ -40,13 +40,23 @@ STAGE_PROMPTS: dict[str, str] = {
     "build": (
         "Stage: build.\n"
         "Task: {idea}\n\n"
-        "If `DEMAND.md` exists, read it first and wire Paddle or Stripe test checkout.\n"
-        "Otherwise, treat this as a feature, fix, or new tool in this directory:\n"
-        "1. Inspect the existing repo (if any) without breaking existing behavior.\n"
-        "2. Implement the smallest clean, working change or MVP.\n"
+        "Treat this as a feature, fix, or tool in this directory:\n"
+        "1. Inspect the existing repo (if any) without breaking existing behavior or processes.\n"
+        "2. Implement the smallest clean, working change.\n"
+        "3. Do NOT add billing, Paddle/Stripe, or marketing landing pages unless the task explicitly asks for them.\n"
+        "4. Write and run automated tests; fix any failures before finishing.\n"
+        f"5. {STYLE_GUARD}\n"
+        "Return the exact files changed, test results, and how to preview or verify locally."
+    ),
+    "build_product": (
+        "Stage: build MVP.\n"
+        "Idea: {idea}\n\n"
+        "Read `DEMAND.md` first.\n"
+        "1. Build the smallest working MVP in this directory.\n"
+        "2. Wire checkout/billing (Paddle or Stripe test mode) and a clean healthcheck.\n"
         "3. Write and run automated tests; fix any failures before finishing.\n"
         f"4. {STYLE_GUARD}\n"
-        "Return the exact files changed, test results, and how to preview or verify locally."
+        "Return the exact files changed, test results, and how to preview locally."
     ),
     "content": (
         "Stage: content and search pages.\n"
@@ -220,7 +230,8 @@ async def run_stage(
     work_dir = Path(job.work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
 
-    prompt = STAGE_PROMPTS[job.stage].format(idea=job.idea)
+    prompt_key = "build_product" if (job.stage == "build" and job.pipeline == "product") else job.stage
+    prompt = STAGE_PROMPTS[prompt_key].format(idea=job.idea)
     harness = os.environ.get("AGENT_HARNESS", "agy")
     custom_cmd = os.environ.get("AGENT_CMD", "")
     cmd = build_stage_command(harness, prompt, work_dir, custom_cmd=custom_cmd)
