@@ -13,7 +13,7 @@ import discord
 from discord.ext import tasks
 from dotenv import load_dotenv
 
-from db import STAGES, Job, QueueDB
+from db import PIPELINES, STAGES, Job, QueueDB
 from runner import resolve_projects_root, run_stage, scan_project_for_proposal
 
 load_dotenv()
@@ -66,28 +66,58 @@ def _format_elapsed(seconds: float) -> str:
     return f"{mins:02d}m {secs:02d}s"
 
 
+def parse_idea_message(
+    raw_text: str,
+    projects_root: Path,
+) -> tuple[str, str, Path | None]:
+    """Return (pipeline, cleaned_task, existing_project_dir_or_none)."""
+    text = raw_text.strip()
+    pipeline = "feature"
+
+    lowered = text.lower()
+    if lowered.startswith("!product "):
+        pipeline = "product"
+        text = text[len("!product ") :].strip()
+    elif text.startswith("$ "):
+        pipeline = "product"
+        text = text[2:].strip()
+
+    target_dir: Path | None = None
+    if ":" in text:
+        prefix, rest = text.split(":", 1)
+        candidate_name = prefix.strip()
+        if candidate_name and "/" not in candidate_name and "\\" not in candidate_name:
+            candidate = projects_root / candidate_name
+            if candidate.is_dir():
+                target_dir = candidate
+                text = rest.strip() or text
+
+    return pipeline, text, target_dir
+
+
 def format_progress_embed(
     job: Job,
     elapsed_s: float | None = None,
     note: str = "",
 ) -> discord.Embed:
     """Build a per-idea progress bar embed for #progress."""
-    idx = STAGES.index(job.stage)
-    completed = len(STAGES) if job.status == "done" else idx
+    stages = PIPELINES.get(job.pipeline, STAGES)
+    idx = stages.index(job.stage)
+    completed = len(stages) if job.status == "done" else idx
     active = 1 if job.status in ("running", "awaiting_approval") else 0
-    filled = min(len(STAGES), completed + active)
-    bar = "■" * filled + "□" * (len(STAGES) - filled)
+    filled = min(len(stages), completed + active)
+    bar = "■" * filled + "□" * (len(stages) - filled)
 
     lines: list[str] = [
-        f"**Idea:** {_clip_inline(job.idea, 240)}",
-        f"**Dir:** `{job.work_dir}`",
-        f"**Progress:** `[{bar}]` {filled}/{len(STAGES)} · `{job.stage}` · **{job.status}**",
+        f"**Task:** {_clip_inline(job.idea, 240)}",
+        f"**Mode:** `{job.pipeline}` · **Dir:** `{job.work_dir}`",
+        f"**Progress:** `[{bar}]` {filled}/{len(stages)} · `{job.stage}` · **{job.status}**",
     ]
     if elapsed_s is not None:
         lines.append(f"**Elapsed:** {_format_elapsed(elapsed_s)}")
 
     stage_lines: list[str] = []
-    for i, stage_name in enumerate(STAGES):
+    for i, stage_name in enumerate(stages):
         if job.status == "done" or i < idx:
             mark = "✅"
         elif i == idx and job.status == "running":
@@ -358,13 +388,14 @@ class AnvilBot(discord.Client):
         if message.channel.id != IDEAS_CHANNEL_ID:
             return
 
-        idea = message.content.strip()
+        raw_idea = message.content.strip()
         image_attachments = [att for att in message.attachments if is_image_attachment(att)]
-        if not idea and not image_attachments:
+        if not raw_idea and not image_attachments:
             return
 
+        pipeline, idea, existing_dir = parse_idea_message(raw_idea, PROJECTS_ROOT)
         slug_source = idea or image_attachments[0].filename
-        work_dir = PROJECTS_ROOT / _slugify(slug_source)
+        work_dir = existing_dir if existing_dir is not None else PROJECTS_ROOT / _slugify(slug_source)
 
         saved_paths: list[Path] = []
         if image_attachments:
@@ -381,10 +412,10 @@ class AnvilBot(discord.Client):
             refs = "\n".join(f"- {p}" for p in saved_paths)
             full_idea = f"{full_idea}\n\nAttached images (inspect these files):\n{refs}"
 
-        job = self.db.enqueue(idea=full_idea, work_dir=str(work_dir))
+        job = self.db.enqueue(idea=full_idea, work_dir=str(work_dir), pipeline=pipeline)
         img_note = f" with {len(saved_paths)} image(s)" if saved_paths else ""
         await message.reply(
-            f"Queued job **#{job.id}**{img_note} at stage `{job.stage}` (`{work_dir}`)."
+            f"Queued job **#{job.id}** (`{job.pipeline}`){img_note} at stage `{job.stage}` (`{work_dir}`)."
         )
         await self.sync_progress(job)
 

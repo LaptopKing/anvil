@@ -8,6 +8,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 STAGES = ("demand", "build", "content", "iterate")
+PIPELINES: dict[str, tuple[str, ...]] = {
+    "feature": ("build", "iterate"),
+    "product": ("demand", "build", "content", "iterate"),
+}
 
 
 @dataclass(frozen=True)
@@ -21,6 +25,7 @@ class Job:
     created_at: str
     updated_at: str
     progress_message_id: int | None = None
+    pipeline: str = "feature"
 
 
 @dataclass(frozen=True)
@@ -65,7 +70,8 @@ class QueueDB:
                     last_output TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
-                    progress_message_id INTEGER
+                    progress_message_id INTEGER,
+                    pipeline TEXT NOT NULL DEFAULT 'feature'
                 )
                 """
             )
@@ -75,6 +81,8 @@ class QueueDB:
             }
             if "progress_message_id" not in cols:
                 conn.execute("ALTER TABLE jobs ADD COLUMN progress_message_id INTEGER")
+            if "pipeline" not in cols:
+                conn.execute("ALTER TABLE jobs ADD COLUMN pipeline TEXT NOT NULL DEFAULT 'product'")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS proposals (
@@ -102,6 +110,7 @@ class QueueDB:
             created_at=row["created_at"],
             updated_at=row["updated_at"],
             progress_message_id=row["progress_message_id"],
+            pipeline=row["pipeline"],
         )
 
     @staticmethod
@@ -117,17 +126,27 @@ class QueueDB:
             updated_at=row["updated_at"],
         )
 
-    def enqueue(self, idea: str, work_dir: str, stage: str = "demand") -> Job:
-        if stage not in STAGES:
-            raise ValueError(f"Unknown stage: {stage}")
+    def enqueue(
+        self,
+        idea: str,
+        work_dir: str,
+        stage: str | None = None,
+        pipeline: str = "feature",
+    ) -> Job:
+        if pipeline not in PIPELINES:
+            raise ValueError(f"Unknown pipeline: {pipeline}")
+        stages = PIPELINES[pipeline]
+        chosen_stage = stage if stage is not None else stages[0]
+        if chosen_stage not in stages:
+            raise ValueError(f"Stage '{chosen_stage}' not in pipeline '{pipeline}'")
         now = _now()
         with self._connect() as conn:
             cur = conn.execute(
                 """
-                INSERT INTO jobs (idea, stage, status, work_dir, last_output, created_at, updated_at)
-                VALUES (?, ?, 'queued', ?, '', ?, ?)
+                INSERT INTO jobs (idea, stage, status, work_dir, last_output, created_at, updated_at, pipeline)
+                VALUES (?, ?, 'queued', ?, '', ?, ?, ?)
                 """,
-                (idea.strip(), stage, work_dir, now, now),
+                (idea.strip(), chosen_stage, work_dir, now, now, pipeline),
             )
             job_id = int(cur.lastrowid)
             row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
@@ -189,12 +208,13 @@ class QueueDB:
         if not job or job.status != "awaiting_approval":
             return None
 
-        idx = STAGES.index(job.stage)
-        if idx + 1 >= len(STAGES):
+        stages = PIPELINES.get(job.pipeline, STAGES)
+        idx = stages.index(job.stage)
+        if idx + 1 >= len(stages):
             next_stage = job.stage
             next_status = "done"
         else:
-            next_stage = STAGES[idx + 1]
+            next_stage = stages[idx + 1]
             next_status = "queued"
 
         with self._connect() as conn:
@@ -263,6 +283,7 @@ class QueueDB:
             idea=f"[Proposal #{prop.id}] {prop.title}: {prop.proposed_change}",
             work_dir=prop.project_dir,
             stage="iterate",
+            pipeline="feature",
         )
         updated_prop = self.get_proposal(proposal_id)
         assert updated_prop is not None

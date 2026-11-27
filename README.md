@@ -16,13 +16,19 @@ A Discord bot and SQLite work queue for CLI coding agents (`agy`, `claude`, `cod
 | `#approvals` | Stage gate for your queued jobs. Renders Markdown natively and attaches `.md` files when long. |
 | `#proposals` | Separate gate for read-only improvement suggestions. Click **Approve Proposal** to queue an `iterate` job, or type `!scan` to run a check now. |
 
+## Two Modes in `#ideas`
+
+- **Default (`feature` mode):** Post any feature, bugfix, or tool idea. Anvil skips `demand` and runs `build` → `iterate`.
+  - To target an existing project folder inside `PROJECTS_ROOT`, prefix with its folder name: `getmynews: simplify custom RSS adding`.
+- **Paid product (`product` mode):** Prefix your message with `!product ` or `$ ` when you want to test whether strangers will pay for a new software product. Anvil runs `demand` → `build` → `content` → `iterate`.
+
 ## Stages
 
 Each queued job runs in its own folder under `PROJECTS_ROOT` (`~/projects` on Linux, `~/Projects` on macOS and Windows by default) and stops for your approval after each step:
 
-1. `demand` — enforces software-only (no physical hardware or inventory), checks real complaints, competitor prices, and where to find the first 10 buyers, then writes `DEMAND.md` and `landing/index.html`.
-2. `build` — builds the MVP, wires Paddle or Stripe test mode, and runs tests.
-3. `content` — writes high-intent search and comparison pages with JSON-LD schema.
+1. `demand` *(product mode only)* — enforces software-only (no physical hardware or inventory), checks real complaints, competitor prices, and where to find the first 10 buyers, then writes `DEMAND.md` and `landing/index.html`.
+2. `build` — implements the feature/fix in an existing repo or builds the MVP (wiring Paddle or Stripe if `DEMAND.md` exists), and runs tests.
+3. `content` *(product mode only)* — writes high-intent search and comparison pages with JSON-LD schema.
 4. `iterate` — implements feedback or an approved proposal from `#proposals`.
 
 ## Image Prompts

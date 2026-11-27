@@ -14,7 +14,11 @@ class TestQueueDB(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_enqueue_claim_approve_flow(self) -> None:
-        job = self.db.enqueue("VAT invoice sync for Hungarian freelancers", "/tmp/vat-sync")
+        job = self.db.enqueue(
+            "VAT invoice sync for Hungarian freelancers",
+            "/tmp/vat-sync",
+            pipeline="product",
+        )
         self.assertEqual(job.stage, "demand")
         self.assertEqual(job.status, "queued")
 
@@ -39,6 +43,23 @@ class TestQueueDB(unittest.TestCase):
         finished = self.db.approve(job.id)
         assert finished is not None
         self.assertEqual(finished.status, "done")
+
+    def test_default_feature_pipeline_skips_demand_and_content(self) -> None:
+        job = self.db.enqueue("Simplify RSS form", "/tmp/getmynews")
+        self.assertEqual(job.pipeline, "feature")
+        self.assertEqual(job.stage, "build")
+
+        self.db.claim_next_queued()
+        self.db.mark_awaiting_approval(job.id, "Built feature")
+        nxt = self.db.approve(job.id)
+        assert nxt is not None
+        self.assertEqual(nxt.stage, "iterate")
+
+        self.db.claim_next_queued()
+        self.db.mark_awaiting_approval(job.id, "Iterated")
+        done = self.db.approve(job.id)
+        assert done is not None
+        self.assertEqual(done.status, "done")
 
     def test_reject_stops_job(self) -> None:
         job = self.db.enqueue("Bad idea", "/tmp/bad")

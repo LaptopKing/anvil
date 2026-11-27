@@ -38,14 +38,15 @@ STAGE_PROMPTS: dict[str, str] = {
         "Return a concise Go/No-Go summary for the #approvals gate."
     ),
     "build": (
-        "Stage: build MVP.\n"
-        "Idea: {idea}\n\n"
-        "Read `DEMAND.md` first.\n"
-        "1. Build the smallest working MVP in this directory.\n"
-        "2. Wire checkout/billing (Paddle or Stripe test mode) and a clean healthcheck.\n"
+        "Stage: build.\n"
+        "Task: {idea}\n\n"
+        "If `DEMAND.md` exists, read it first and wire Paddle or Stripe test checkout.\n"
+        "Otherwise, treat this as a feature, fix, or new tool in this directory:\n"
+        "1. Inspect the existing repo (if any) without breaking existing behavior.\n"
+        "2. Implement the smallest clean, working change or MVP.\n"
         "3. Write and run automated tests; fix any failures before finishing.\n"
         f"4. {STYLE_GUARD}\n"
-        "Return the exact files changed, test results, and how to preview locally."
+        "Return the exact files changed, test results, and how to preview or verify locally."
     ),
     "content": (
         "Stage: content and search pages.\n"
@@ -97,7 +98,7 @@ HARNESSES: dict[str, HarnessSpec] = {
             "-p",
             "{prompt}",
             "--mode",
-            "auto",
+            "accept-edits",
             "--sandbox",
             "--output-format",
             "text",

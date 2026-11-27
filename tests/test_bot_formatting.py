@@ -1,6 +1,8 @@
 import os
+import tempfile
 import unittest
-from unittest.mock import MagicMock, patch
+from pathlib import Path
+from unittest.mock import MagicMock
 
 import discord
 
@@ -11,7 +13,13 @@ os.environ.setdefault("WORK_LOG_CHANNEL_ID", "2")
 os.environ.setdefault("APPROVALS_CHANNEL_ID", "3")
 os.environ.setdefault("PROPOSALS_CHANNEL_ID", "4")
 
-from bot import EMBED_DESC_LIMIT, build_output_payload, format_progress_embed, is_image_attachment
+from bot import (
+    EMBED_DESC_LIMIT,
+    build_output_payload,
+    format_progress_embed,
+    is_image_attachment,
+    parse_idea_message,
+)
 from db import Job
 
 
@@ -26,6 +34,7 @@ class TestBotFormatting(unittest.TestCase):
             last_output="",
             created_at="2026-11-27T00:00:00+00:00",
             updated_at="2026-11-27T00:00:00+00:00",
+            pipeline="product",
         )
 
     def test_progress_embed_shows_bar_and_stages(self) -> None:
@@ -79,6 +88,23 @@ class TestBotFormatting(unittest.TestCase):
         txt.content_type = "text/plain"
         txt.filename = "notes.txt"
         self.assertFalse(is_image_attachment(txt))
+
+    def test_parse_idea_message_modes_and_existing_project(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "getmynews").mkdir()
+
+            p1, t1, d1 = parse_idea_message("Add dark mode", root)
+            self.assertEqual((p1, t1, d1), ("feature", "Add dark mode", None))
+
+            p2, t2, d2 = parse_idea_message("!product Invoice sync tool", root)
+            self.assertEqual((p2, t2, d2), ("product", "Invoice sync tool", None))
+
+            p3, t3, d3 = parse_idea_message("$ Invoice sync tool", root)
+            self.assertEqual((p3, t3, d3), ("product", "Invoice sync tool", None))
+
+            p4, t4, d4 = parse_idea_message("getmynews: Simplify RSS form", root)
+            self.assertEqual((p4, t4, d4), ("feature", "Simplify RSS form", root / "getmynews"))
 
 
 if __name__ == "__main__":
