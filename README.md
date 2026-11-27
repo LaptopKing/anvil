@@ -16,11 +16,13 @@ A Discord bot and SQLite work queue for CLI coding agents (`agy`, `claude`, `cod
 | `#approvals` | Stage gate for your queued jobs. Renders Markdown natively and attaches `.md` files when long. |
 | `#proposals` | Separate gate for read-only improvement suggestions. Click **Approve Proposal** to queue an `iterate` job, or type `!scan` to run a check now. |
 
-## Two Modes in `#ideas`
+## Auto-Detection & Two Modes in `#ideas`
 
-- **Default (`feature` mode):** Post any feature, bugfix, or tool idea. Anvil skips `demand` and runs `build` → `iterate`.
-  - To target an existing project folder inside `PROJECTS_ROOT`, prefix with its folder name: `getmynews: simplify custom RSS adding`.
-- **Paid product (`product` mode):** Prefix your message with `!product ` or `$ ` when you want to test whether strangers will pay for a new software product. Anvil runs `demand` → `build` → `content` → `iterate`.
+When you post in `#ideas`, Anvil reads project specs (`AGENTS.md`, `CLAUDE.md`, `README.md`, `DEMAND.md`, `pyproject.toml`, `package.json`) in `PROJECTS_ROOT` and queries `cephalo` (if installed) to route your message automatically:
+
+- **Default (`feature` mode):** Runs `build` → `iterate`. If your message matches an existing project's specs or memory, it runs directly inside that project folder.
+- **Paid product (`product` mode):** Triggers automatically on monetization/validation phrasing (or when prefixed with `!product ` or `$ `), running `demand` → `build` → `content` → `iterate`.
+- **Manual overrides:** Prefix with `<folder>: <task>` to force an existing folder, or `!product ` / `$ ` to force `product` mode.
 
 ## Stages
 

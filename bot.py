@@ -14,6 +14,7 @@ from discord.ext import tasks
 from dotenv import load_dotenv
 
 from db import PIPELINES, STAGES, Job, QueueDB
+from router import detect_idea_route
 from runner import resolve_projects_root, run_stage, scan_project_for_proposal
 
 load_dotenv()
@@ -64,35 +65,6 @@ def _format_elapsed(seconds: float) -> str:
     if hours:
         return f"{hours}h {mins:02d}m {secs:02d}s"
     return f"{mins:02d}m {secs:02d}s"
-
-
-def parse_idea_message(
-    raw_text: str,
-    projects_root: Path,
-) -> tuple[str, str, Path | None]:
-    """Return (pipeline, cleaned_task, existing_project_dir_or_none)."""
-    text = raw_text.strip()
-    pipeline = "feature"
-
-    lowered = text.lower()
-    if lowered.startswith("!product "):
-        pipeline = "product"
-        text = text[len("!product ") :].strip()
-    elif text.startswith("$ "):
-        pipeline = "product"
-        text = text[2:].strip()
-
-    target_dir: Path | None = None
-    if ":" in text:
-        prefix, rest = text.split(":", 1)
-        candidate_name = prefix.strip()
-        if candidate_name and "/" not in candidate_name and "\\" not in candidate_name:
-            candidate = projects_root / candidate_name
-            if candidate.is_dir():
-                target_dir = candidate
-                text = rest.strip() or text
-
-    return pipeline, text, target_dir
 
 
 def format_progress_embed(
@@ -393,9 +365,15 @@ class AnvilBot(discord.Client):
         if not raw_idea and not image_attachments:
             return
 
-        pipeline, idea, existing_dir = parse_idea_message(raw_idea, PROJECTS_ROOT)
+        route = detect_idea_route(raw_idea, PROJECTS_ROOT)
+        pipeline = route.pipeline
+        idea = route.task
         slug_source = idea or image_attachments[0].filename
-        work_dir = existing_dir if existing_dir is not None else PROJECTS_ROOT / _slugify(slug_source)
+        work_dir = (
+            route.project_dir
+            if route.project_dir is not None
+            else PROJECTS_ROOT / _slugify(slug_source)
+        )
 
         saved_paths: list[Path] = []
         if image_attachments:
@@ -415,7 +393,8 @@ class AnvilBot(discord.Client):
         job = self.db.enqueue(idea=full_idea, work_dir=str(work_dir), pipeline=pipeline)
         img_note = f" with {len(saved_paths)} image(s)" if saved_paths else ""
         await message.reply(
-            f"Queued job **#{job.id}** (`{job.pipeline}`){img_note} at stage `{job.stage}` (`{work_dir}`)."
+            f"Queued job **#{job.id}** (`{job.pipeline}`, {route.reason}){img_note} "
+            f"at stage `{job.stage}` (`{work_dir}`)."
         )
         await self.sync_progress(job)
 

@@ -18,7 +18,6 @@ from bot import (
     build_output_payload,
     format_progress_embed,
     is_image_attachment,
-    parse_idea_message,
 )
 from db import Job
 
@@ -88,23 +87,6 @@ class TestBotFormatting(unittest.TestCase):
         txt.content_type = "text/plain"
         txt.filename = "notes.txt"
         self.assertFalse(is_image_attachment(txt))
-
-    def test_parse_idea_message_modes_and_existing_project(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            (root / "getmynews").mkdir()
-
-            p1, t1, d1 = parse_idea_message("Add dark mode", root)
-            self.assertEqual((p1, t1, d1), ("feature", "Add dark mode", None))
-
-            p2, t2, d2 = parse_idea_message("!product Invoice sync tool", root)
-            self.assertEqual((p2, t2, d2), ("product", "Invoice sync tool", None))
-
-            p3, t3, d3 = parse_idea_message("$ Invoice sync tool", root)
-            self.assertEqual((p3, t3, d3), ("product", "Invoice sync tool", None))
-
-            p4, t4, d4 = parse_idea_message("getmynews: Simplify RSS form", root)
-            self.assertEqual((p4, t4, d4), ("feature", "Simplify RSS form", root / "getmynews"))
 
 
 if __name__ == "__main__":
