@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import signal
 from pathlib import Path
 
 import discord
@@ -170,14 +171,42 @@ class AnvilBot(discord.Client):
         self.db = QueueDB(DB_PATH)
         self._worker_lock = asyncio.Lock()
         self._scan_lock = asyncio.Lock()
+        self._announced_online = False
+        self._shutting_down = False
 
     async def setup_hook(self) -> None:
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            loop.add_signal_handler(sig, lambda s=sig: asyncio.create_task(self.graceful_shutdown(s)))
         self.process_queue.start()
         self.scan_for_proposals.change_interval(minutes=PROPOSAL_SCAN_MINUTES)
         self.scan_for_proposals.start()
 
     async def on_ready(self) -> None:
         print(f"Anvil connected as {self.user}")
+        if not self._announced_online:
+            self._announced_online = True
+            work_log = self.get_channel(WORK_LOG_CHANNEL_ID)
+            if isinstance(work_log, discord.abc.Messageable):
+                await work_log.send("Anvil is online and ready for action.")
+
+    async def graceful_shutdown(self, sig: signal.Signals) -> None:
+        if self._shutting_down:
+            return
+        self._shutting_down = True
+        print(f"Received {sig.name}, shutting down...")
+        self.process_queue.cancel()
+        self.scan_for_proposals.cancel()
+        try:
+            work_log = self.get_channel(WORK_LOG_CHANNEL_ID)
+            if isinstance(work_log, discord.abc.Messageable) and not self.is_closed():
+                await asyncio.wait_for(
+                    work_log.send("Anvil is shutting down and will not be available."),
+                    timeout=5.0,
+                )
+        except Exception as exc:
+            print(f"Could not send shutdown notice: {exc}")
+        await self.close()
 
     async def on_message(self, message: discord.Message) -> None:
         if message.author.bot:
