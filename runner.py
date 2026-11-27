@@ -24,12 +24,17 @@ STAGE_PROMPTS: dict[str, str] = {
     "demand": (
         "Stage: demand validation.\n"
         "Idea: {idea}\n\n"
-        "1. Research real complaints, existing competitors, and willingness to pay.\n"
-        "2. Write a short demand brief in `DEMAND.md` with concrete evidence, "
-        "target buyer, price point (EUR/USD), and payment path (Paddle MoR or Stripe + Szamlazz.hu/Billingo for Hungary).\n"
+        "Hard constraints: software-only, zero physical hardware, zero inventory, zero upfront capital.\n"
+        "If the idea requires physical hardware manufacturing, recommend NO-GO immediately.\n\n"
+        "1. Research real complaints, existing competitors, and what buyers already pay.\n"
+        "2. Write a concise `DEMAND.md` with:\n"
+        "   - Target buyer & paid benchmark (exact competitor prices).\n"
+        "   - First 10 buyers: exact subreddits, communities, directories, or search queries to reach them this week.\n"
+        "   - Price point (EUR/USD) and Hungary-ready payment path (Paddle MoR or Stripe + Szamlazz.hu/Billingo).\n"
+        "   - Explicit GO or NO-GO recommendation.\n"
         "3. Draft a 1-page waitlist or pre-order landing page in `landing/index.html`.\n"
         f"4. {STYLE_GUARD}\n"
-        "Return a concise summary for the #approvals gate."
+        "Return a concise Go/No-Go summary for the #approvals gate."
     ),
     "build": (
         "Stage: build MVP.\n"
