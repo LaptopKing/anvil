@@ -13,7 +13,7 @@ from discord.ext import tasks
 from dotenv import load_dotenv
 
 from db import QueueDB
-from runner import run_stage, scan_project_for_proposal
+from runner import resolve_projects_root, run_stage, scan_project_for_proposal
 
 load_dotenv()
 
@@ -23,9 +23,7 @@ WORK_LOG_CHANNEL_ID = int(os.environ["WORK_LOG_CHANNEL_ID"])
 APPROVALS_CHANNEL_ID = int(os.environ["APPROVALS_CHANNEL_ID"])
 PROPOSALS_CHANNEL_ID = int(os.environ["PROPOSALS_CHANNEL_ID"])
 OWNER_USER_ID = int(os.environ["OWNER_USER_ID"]) if os.environ.get("OWNER_USER_ID") else None
-PROJECTS_ROOT = Path(
-    os.environ.get("PROJECTS_ROOT", "/home/strider/projects/anvil-projects")
-)
+PROJECTS_ROOT = resolve_projects_root()
 PROPOSAL_SCAN_MINUTES = int(os.environ.get("PROPOSAL_SCAN_MINUTES", "60"))
 DB_PATH = Path(__file__).parent / "queue.db"
 

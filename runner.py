@@ -1,17 +1,21 @@
-"""Stage runner and read-only proposal scanner for Anvil."""
+"""Agent harness registry, stage runner, and read-only proposal scanner for Anvil."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import os
+import platform
+import shlex
+from dataclasses import dataclass
 from pathlib import Path
 
 from db import Job
 
 STYLE_GUARD = (
-    "Apply the no-ai-slop and anti-ai-writing skills to every product name, "
-    "file name, heading, and sentence of copy. Use plain, concrete words. "
-    "Do not invent metrics or fake claims."
+    "Apply plain, concrete naming and writing rules (no-ai-slop and anti-ai-writing "
+    "if installed) to every product name, file name, heading, and sentence of copy. "
+    "Use plain, concrete words. Do not invent metrics or fake claims."
 )
 
 STAGE_PROMPTS: dict[str, str] = {
@@ -70,25 +74,146 @@ PROPOSAL_SCHEMA = json.dumps(
 )
 
 
+@dataclass(frozen=True)
+class HarnessSpec:
+    """Command templates for a CLI agent harness."""
+
+    stage_args: tuple[str, ...]
+    proposal_args: tuple[str, ...] | None = None
+
+
+HARNESSES: dict[str, HarnessSpec] = {
+    "agy": HarnessSpec(
+        stage_args=(
+            "agy",
+            "-p",
+            "{prompt}",
+            "--mode",
+            "auto",
+            "--sandbox",
+            "--output-format",
+            "text",
+            "--add-dir",
+            "{work_dir}",
+        ),
+        proposal_args=(
+            "agy",
+            "-p",
+            "{prompt}",
+            "--mode",
+            "plan",
+            "--sandbox",
+            "--output-format",
+            "json",
+            "--json-schema",
+            "{schema}",
+            "--add-dir",
+            "{work_dir}",
+        ),
+    ),
+    "claude": HarnessSpec(
+        stage_args=(
+            "claude",
+            "-p",
+            "{prompt}",
+            "--permission-mode",
+            "acceptEdits",
+            "--output-format",
+            "text",
+        ),
+        proposal_args=(
+            "claude",
+            "-p",
+            "{prompt}",
+            "--permission-mode",
+            "plan",
+            "--output-format",
+            "json",
+            "--json-schema",
+            "{schema}",
+        ),
+    ),
+    "codex": HarnessSpec(
+        stage_args=("codex", "exec", "{prompt}", "--full-auto"),
+        proposal_args=("codex", "exec", "{prompt}", "--sandbox", "read-only"),
+    ),
+}
+
+
+def default_projects_root() -> Path:
+    """Return ~/projects on Linux and ~/Projects on macOS/Windows."""
+    folder = "Projects" if platform.system() in ("Darwin", "Windows") else "projects"
+    return Path.home() / folder
+
+
+def resolve_projects_root(configured: str | None = None) -> Path:
+    """Use configured PROJECTS_ROOT if non-empty, otherwise the OS default."""
+    raw = (configured if configured is not None else os.environ.get("PROJECTS_ROOT", "")).strip()
+    return Path(raw).expanduser() if raw else default_projects_root()
+
+
+def _format_args(template: tuple[str, ...], **values: str) -> list[str]:
+    return [part.format(**values) for part in template]
+
+
+def build_stage_command(
+    harness: str,
+    prompt: str,
+    work_dir: Path,
+    custom_cmd: str = "",
+) -> list[str]:
+    """Build the argv list for running a job stage on the selected harness."""
+    name = harness.strip().lower() or "agy"
+    if name == "custom":
+        if not custom_cmd.strip():
+            raise ValueError("AGENT_CMD must be set when AGENT_HARNESS=custom")
+        parts = tuple(shlex.split(custom_cmd))
+        return _format_args(parts, prompt=prompt, work_dir=str(work_dir))
+
+    spec = HARNESSES.get(name)
+    if not spec:
+        supported = ", ".join((*HARNESSES.keys(), "custom"))
+        raise ValueError(f"Unsupported AGENT_HARNESS '{harness}'. Supported: {supported}")
+    return _format_args(spec.stage_args, prompt=prompt, work_dir=str(work_dir))
+
+
+def build_proposal_command(
+    harness: str,
+    prompt: str,
+    project_dir: Path,
+    custom_cmd: str = "",
+) -> list[str] | None:
+    """Build the argv list for a read-only proposal scan, or None if unsupported."""
+    name = harness.strip().lower() or "agy"
+    if name == "custom":
+        if not custom_cmd.strip():
+            return None
+        parts = tuple(shlex.split(custom_cmd))
+        return _format_args(parts, prompt=prompt, work_dir=str(project_dir), schema=PROPOSAL_SCHEMA)
+
+    spec = HARNESSES.get(name)
+    if not spec or not spec.proposal_args:
+        return None
+    return _format_args(
+        spec.proposal_args,
+        prompt=prompt,
+        work_dir=str(project_dir),
+        schema=PROPOSAL_SCHEMA,
+    )
+
+
 async def run_stage(job: Job) -> tuple[bool, str]:
-    """Run `agy -p` for the given job's current stage."""
+    """Run the configured agent harness for the given job's current stage."""
     work_dir = Path(job.work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
 
-    template = STAGE_PROMPTS[job.stage]
-    prompt = template.format(idea=job.idea)
+    prompt = STAGE_PROMPTS[job.stage].format(idea=job.idea)
+    harness = os.environ.get("AGENT_HARNESS", "agy")
+    custom_cmd = os.environ.get("AGENT_CMD", "")
+    cmd = build_stage_command(harness, prompt, work_dir, custom_cmd=custom_cmd)
 
     proc = await asyncio.create_subprocess_exec(
-        "agy",
-        "-p",
-        prompt,
-        "--mode",
-        "auto",
-        "--sandbox",
-        "--output-format",
-        "text",
-        "--add-dir",
-        str(work_dir),
+        *cmd,
         cwd=str(work_dir),
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
@@ -99,7 +224,7 @@ async def run_stage(job: Job) -> tuple[bool, str]:
 
     if proc.returncode != 0:
         combined = "\n".join(part for part in (out_text, err_text) if part)
-        return False, combined or f"agy exited with code {proc.returncode}"
+        return False, combined or f"{cmd[0]} exited with code {proc.returncode}"
 
     return True, out_text or "(no output)"
 
@@ -109,27 +234,21 @@ async def scan_project_for_proposal(project_dir: Path) -> dict[str, object] | No
     if not project_dir.is_dir():
         return None
 
+    harness = os.environ.get("AGENT_HARNESS", "agy")
+    custom_cmd = os.environ.get("AGENT_PROPOSAL_CMD", "")
     prompt = (
         f"Inspect the project in `{project_dir}` without modifying any files.\n"
         "Find at most ONE concrete, high-value improvement (a bug, missing test, "
         "broken conversion step, or security/checkout gap). If nothing stands out, "
-        "set has_proposal to false.\n"
+        "set has_proposal to false. Return ONLY JSON matching the schema.\n"
         f"{STYLE_GUARD}"
     )
+    cmd = build_proposal_command(harness, prompt, project_dir, custom_cmd=custom_cmd)
+    if not cmd:
+        return None
 
     proc = await asyncio.create_subprocess_exec(
-        "agy",
-        "-p",
-        prompt,
-        "--mode",
-        "plan",
-        "--sandbox",
-        "--output-format",
-        "json",
-        "--json-schema",
-        PROPOSAL_SCHEMA,
-        "--add-dir",
-        str(project_dir),
+        *cmd,
         cwd=str(project_dir),
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
