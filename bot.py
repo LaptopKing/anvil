@@ -36,6 +36,15 @@ DB_PATH = Path(__file__).parent / "queue.db"
 EMBED_DESC_LIMIT = 3900
 
 
+IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
+
+
+def is_image_attachment(att: discord.Attachment) -> bool:
+    if att.content_type and att.content_type.startswith("image/"):
+        return True
+    return att.filename.lower().endswith(IMAGE_EXTENSIONS)
+
+
 def _slugify(text: str) -> str:
     words = re.findall(r"[a-z0-9]+", text.lower())
     return "-".join(words[:5]) or "idea"
@@ -350,13 +359,32 @@ class AnvilBot(discord.Client):
             return
 
         idea = message.content.strip()
-        if not idea:
+        image_attachments = [att for att in message.attachments if is_image_attachment(att)]
+        if not idea and not image_attachments:
             return
 
-        work_dir = PROJECTS_ROOT / _slugify(idea)
-        job = self.db.enqueue(idea=idea, work_dir=str(work_dir))
+        slug_source = idea or image_attachments[0].filename
+        work_dir = PROJECTS_ROOT / _slugify(slug_source)
+
+        saved_paths: list[Path] = []
+        if image_attachments:
+            att_dir = work_dir / ".anvil-attachments"
+            att_dir.mkdir(parents=True, exist_ok=True)
+            for idx, att in enumerate(image_attachments, start=1):
+                safe_name = re.sub(r"[^a-zA-Z0-9._-]", "_", att.filename) or f"image-{idx}.png"
+                dest = att_dir / f"{message.id}-{idx}-{safe_name}"
+                await att.save(dest)
+                saved_paths.append(dest)
+
+        full_idea = idea or "Analyze the attached image(s) and propose next steps."
+        if saved_paths:
+            refs = "\n".join(f"- {p}" for p in saved_paths)
+            full_idea = f"{full_idea}\n\nAttached images (inspect these files):\n{refs}"
+
+        job = self.db.enqueue(idea=full_idea, work_dir=str(work_dir))
+        img_note = f" with {len(saved_paths)} image(s)" if saved_paths else ""
         await message.reply(
-            f"Queued job **#{job.id}** at stage `{job.stage}` (`{work_dir}`)."
+            f"Queued job **#{job.id}**{img_note} at stage `{job.stage}` (`{work_dir}`)."
         )
         await self.sync_progress(job)
 

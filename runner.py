@@ -17,7 +17,8 @@ from db import Job
 STYLE_GUARD = (
     "Apply plain, concrete naming and writing rules (no-ai-slop and anti-ai-writing "
     "if installed) to every product name, file name, heading, and sentence of copy. "
-    "Use plain, concrete words. Do not invent metrics or fake claims."
+    "Use plain, concrete words. Do not invent metrics or fake claims. "
+    "If the prompt lists attached image paths, read/inspect those image files first."
 )
 
 STAGE_PROMPTS: dict[str, str] = {

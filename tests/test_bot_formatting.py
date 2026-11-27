@@ -1,6 +1,6 @@
 import os
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import discord
 
@@ -11,7 +11,7 @@ os.environ.setdefault("WORK_LOG_CHANNEL_ID", "2")
 os.environ.setdefault("APPROVALS_CHANNEL_ID", "3")
 os.environ.setdefault("PROPOSALS_CHANNEL_ID", "4")
 
-from bot import EMBED_DESC_LIMIT, build_output_payload, format_progress_embed
+from bot import EMBED_DESC_LIMIT, build_output_payload, format_progress_embed, is_image_attachment
 from db import Job
 
 
@@ -63,6 +63,22 @@ class TestBotFormatting(unittest.TestCase):
         assert embed.description is not None
         self.assertLessEqual(len(embed.description), 4096)
         self.assertIn("full.md", embed.description)
+
+    def test_is_image_attachment(self) -> None:
+        png = MagicMock(spec=discord.Attachment)
+        png.content_type = "image/png"
+        png.filename = "screen.png"
+        self.assertTrue(is_image_attachment(png))
+
+        webp_no_mime = MagicMock(spec=discord.Attachment)
+        webp_no_mime.content_type = None
+        webp_no_mime.filename = "mockup.WEBP"
+        self.assertTrue(is_image_attachment(webp_no_mime))
+
+        txt = MagicMock(spec=discord.Attachment)
+        txt.content_type = "text/plain"
+        txt.filename = "notes.txt"
+        self.assertFalse(is_image_attachment(txt))
 
 
 if __name__ == "__main__":
