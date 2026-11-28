@@ -9,6 +9,7 @@ import re
 import signal
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import unquote
 
 import discord
 from discord.ext import tasks
@@ -87,24 +88,76 @@ def format_proposal_badge(category: str) -> tuple[str, discord.Color]:
     return (label, discord.Color.blurple())
 
 
-def collect_proposal_evidence_files(
+_MEDIA_EXT_PATTERN = "|".join(ext.lstrip(".") for ext in EVIDENCE_EXTENSIONS)
+_FILE_URI_RE = re.compile(r"file://([^\s)>\]\"'`]+)", re.IGNORECASE)
+_MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)\)")
+_PATH_TOKEN_RE = re.compile(
+    rf"(?:^|[\s`\"'(])((?:~|/(?!/))[^\s`\"'()<>]+\.(?:{_MEDIA_EXT_PATTERN}))(?=$|[\s`\"'),.:;!?])",
+    re.IGNORECASE,
+)
+
+
+def _clean_media_candidate(raw: str) -> str:
+    cleaned = unquote(raw.strip())
+    for sep in ("#", "?"):
+        if sep in cleaned:
+            cleaned = cleaned.split(sep, 1)[0]
+    return cleaned.strip()
+
+
+def extract_media_paths_from_output(output: str) -> list[str]:
+    """Extract unique local image/video paths referenced in agent markdown output."""
+    if not output:
+        return []
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: str) -> None:
+        cleaned = _clean_media_candidate(raw)
+        if not cleaned or cleaned.startswith(("http://", "https://")):
+            return
+        if not cleaned.lower().endswith(EVIDENCE_EXTENSIONS):
+            return
+        if cleaned not in seen:
+            seen.add(cleaned)
+            candidates.append(cleaned)
+
+    for match in _FILE_URI_RE.finditer(output):
+        _add(match.group(1))
+    for match in _MD_LINK_RE.finditer(output):
+        target = match.group(1)
+        if target.lower().startswith("file://"):
+            target = target[7:]
+        _add(target)
+    for match in _PATH_TOKEN_RE.finditer(output):
+        _add(match.group(1))
+
+    return candidates
+
+
+def collect_evidence_files(
     evidence_paths: list[str] | tuple[str, ...],
     project_dir: Path,
+    *,
+    max_files: int = 4,
 ) -> tuple[list[discord.File], str | None]:
     """Build Discord attachments for valid local screenshot/video evidence files."""
     files: list[discord.File] = []
     first_image_name: str | None = None
+    seen_resolved: set[Path] = set()
     allowed_roots = (project_dir.resolve(), Path("/tmp").resolve())
 
     for raw in evidence_paths:
-        if len(files) >= 4:
+        if len(files) >= max_files:
             break
-        candidate = Path(str(raw).strip())
+        candidate = Path(str(raw).strip()).expanduser()
         if not candidate.is_absolute():
             candidate = project_dir / candidate
         try:
             resolved = candidate.resolve()
         except OSError:
+            continue
+        if resolved in seen_resolved:
             continue
         if not any(resolved == root or root in resolved.parents for root in allowed_roots):
             continue
@@ -116,11 +169,20 @@ def collect_proposal_evidence_files(
         except OSError:
             continue
 
+        seen_resolved.add(resolved)
         files.append(discord.File(resolved, filename=resolved.name))
         if first_image_name is None and resolved.name.lower().endswith(IMAGE_EXTENSIONS):
             first_image_name = resolved.name
 
     return files, first_image_name
+
+
+def collect_proposal_evidence_files(
+    evidence_paths: list[str] | tuple[str, ...],
+    project_dir: Path,
+) -> tuple[list[discord.File], str | None]:
+    """Build Discord attachments for up to 4 proposal evidence files."""
+    return collect_evidence_files(evidence_paths, project_dir, max_files=4)
 
 
 def is_image_attachment(att: discord.Attachment) -> bool:
@@ -901,6 +963,9 @@ class AnvilBot(discord.Client):
             awaiting_job = self.db.get(job.id) or job
             await self.sync_progress(awaiting_job, note="Waiting for approval in #approvals.")
 
+            media_paths = extract_media_paths_from_output(output)
+            work_path = Path(job.work_dir)
+
             if isinstance(thread, discord.abc.Messageable):
                 t_embed, t_att = build_output_payload(
                     title=f"Job #{job.id} — `{job.stage}` output",
@@ -909,12 +974,18 @@ class AnvilBot(discord.Client):
                     color=discord.Color.green(),
                     filename=f"job-{job.id}-{job.stage}.md",
                 )
+                t_media, t_first_img = collect_evidence_files(
+                    media_paths, work_path, max_files=9 if t_att is not None else 10
+                )
+                if len(t_media) == 1 and t_first_img:
+                    t_embed.set_image(url=f"attachment://{t_first_img}")
+                t_files: list[discord.File] = ([t_att] if t_att is not None else []) + t_media
                 t_kwargs: dict[str, object] = {
                     "embed": t_embed,
                     "silent": SILENT_THREAD_UPDATES,
                 }
-                if t_att is not None:
-                    t_kwargs["file"] = t_att
+                if t_files:
+                    t_kwargs["files"] = t_files
                 await thread.send(**t_kwargs)  # type: ignore[arg-type]
 
             if isinstance(approvals, discord.abc.Messageable):
@@ -928,12 +999,20 @@ class AnvilBot(discord.Client):
                     color=discord.Color.orange(),
                     filename=f"job-{job.id}-{job.stage}.md",
                 )
+                a_media, a_first_img = collect_evidence_files(
+                    media_paths, work_path, max_files=9 if attachment is not None else 10
+                )
+                if len(a_media) == 1 and a_first_img:
+                    embed.set_image(url=f"attachment://{a_first_img}")
+                a_files: list[discord.File] = (
+                    ([attachment] if attachment is not None else []) + a_media
+                )
                 send_kwargs: dict[str, object] = {
                     "embed": embed,
                     "view": ApprovalView(self, job.id),
                 }
-                if attachment is not None:
-                    send_kwargs["file"] = attachment
+                if a_files:
+                    send_kwargs["files"] = a_files
                 await approvals.send(**send_kwargs)  # type: ignore[arg-type]
 
     @tasks.loop(minutes=60)

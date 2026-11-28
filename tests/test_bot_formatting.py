@@ -91,6 +91,33 @@ class TestBotFormatting(unittest.TestCase):
         txt.filename = "notes.txt"
         self.assertFalse(is_image_attachment(txt))
 
+    def test_extract_and_collect_media_from_markdown_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp) / "quadrel"
+            logo_dir = project / "assets" / "logo"
+            logo_dir.mkdir(parents=True)
+            names = [f"quadrel-logo-{i}.png" for i in range(1, 6)]
+            for name in names:
+                (logo_dir / name).write_bytes(b"\x89PNG\r\n\x1a\n")
+
+            output = "\n".join(
+                f"{i}. [{name}](file://{(logo_dir / name).as_posix()})"
+                for i, name in enumerate(names, start=1)
+            )
+            output += "\nIgnore remote: https://example.com/pic.png and outside: /etc/passwd.png"
+
+            paths = bot_mod.extract_media_paths_from_output(output)
+            self.assertNotIn("https://example.com/pic.png", paths)
+            self.assertEqual(len(paths), 6)  # 5 valid + /etc/passwd.png (filtered below)
+
+            files, first_img = bot_mod.collect_evidence_files(paths, project, max_files=10)
+            try:
+                self.assertEqual([f.filename for f in files], names)
+                self.assertEqual(first_img, "quadrel-logo-1.png")
+            finally:
+                for f in files:
+                    f.close()
+
 
 class TestProposalScanSafety(unittest.IsolatedAsyncioTestCase):
     def test_auto_scan_disabled_by_default(self) -> None:
