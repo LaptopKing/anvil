@@ -135,6 +135,47 @@ def extract_media_paths_from_output(output: str) -> list[str]:
     return candidates
 
 
+_OPTION_LINE_RE = re.compile(
+    r"^\s*(?:[-*]\s+)?(?:Option\s+)?(\d{1,2})[.):]\s+(.+?)\s*$",
+    re.IGNORECASE,
+)
+_MD_FILE_LINK_RE = re.compile(r"!?\[[^\]]*\]\(file://[^)]+\)")
+_MD_INLINE_LINK_RE = re.compile(r"!?\[([^\]]*)\]\([^)]+\)")
+
+
+def _clean_option_label(raw: str) -> str:
+    text = _MD_FILE_LINK_RE.sub("", raw)
+    text = _MD_INLINE_LINK_RE.sub(r"\1", text)
+    text = re.sub(r"[*_`]+", "", text)
+    text = re.sub(r"\s+", " ", text).strip().rstrip(":").strip()
+    return text[:92]
+
+
+def extract_decision_options(output: str) -> list[tuple[str, str]]:
+    """Extract sequential numbered options (1., 2., ...) for Discord Select menus."""
+    if not output:
+        return []
+    options: list[tuple[str, str]] = []
+    expected_num = 1
+    for line in output.splitlines():
+        match = _OPTION_LINE_RE.match(line)
+        if not match:
+            continue
+        num = int(match.group(1))
+        if num != expected_num:
+            if options:
+                break
+            continue
+        label = _clean_option_label(match.group(2))
+        if not label:
+            continue
+        options.append((str(num), label))
+        expected_num += 1
+        if len(options) >= 25:
+            break
+    return options if len(options) >= 2 else []
+
+
 def collect_evidence_files(
     evidence_paths: list[str] | tuple[str, ...],
     project_dir: Path,
@@ -455,19 +496,95 @@ class GitCommitView(discord.ui.View):
         )
 
 
-class ApprovalView(discord.ui.View):
-    """Approve/Reject buttons in #approvals for completed job stages."""
+class _DecisionOptionSelect(discord.ui.Select):
+    """Dropdown in #approvals to pick one of the agent's listed options."""
 
-    def __init__(self, bot: AnvilBot, job_id: int) -> None:
+    def __init__(self, parent_view: ApprovalView, options: list[tuple[str, str]]) -> None:
+        select_options = [
+            discord.SelectOption(
+                label=f"{num}. {label}"[:100],
+                value=f"{num}. {label}"[:100],
+            )
+            for num, label in options[:25]
+        ]
+        super().__init__(
+            placeholder="Pick an option to proceed with...",
+            min_values=1,
+            max_values=1,
+            options=select_options,
+            row=0,
+        )
+        self.parent_view = parent_view
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await self.parent_view.handle_option_select(interaction, self.values[0])
+
+
+class ApprovalView(discord.ui.View):
+    """Approve/Reject buttons (plus optional option picker) in #approvals."""
+
+    def __init__(
+        self,
+        bot: AnvilBot,
+        job_id: int,
+        options: list[tuple[str, str]] | None = None,
+    ) -> None:
         super().__init__(timeout=None)
         self.bot = bot
         self.db = bot.db
         self.job_id = job_id
+        if options and len(options) >= 2:
+            self.add_item(_DecisionOptionSelect(self, options))
 
     def _is_authorized(self, interaction: discord.Interaction) -> bool:
         return OWNER_USER_ID is None or interaction.user.id == OWNER_USER_ID
 
-    @discord.ui.button(label="Approve", style=discord.ButtonStyle.green)
+    async def handle_option_select(
+        self, interaction: discord.Interaction, chosen: str
+    ) -> None:
+        if not self._is_authorized(interaction):
+            await interaction.response.send_message(
+                "Only the owner can select an option.", ephemeral=True
+            )
+            return
+
+        current = self.db.get(self.job_id)
+        if not current or current.status != "awaiting_approval":
+            await interaction.response.send_message(
+                f"Job #{self.job_id} is no longer awaiting approval.", ephemeral=True
+            )
+            return
+
+        updated = self.db.queue_followup(
+            self.job_id,
+            f"Selected option: {chosen}\nProceed with this option.",
+        )
+        if not updated:
+            await interaction.response.send_message(
+                f"Job #{self.job_id} could not be queued.", ephemeral=True
+            )
+            return
+
+        for child in self.children:
+            child.disabled = True  # type: ignore[attr-defined]
+
+        await interaction.response.edit_message(
+            content=(
+                f"Selected **{chosen}** by {interaction.user.mention}. "
+                f"Queued follow-up on stage `{updated.stage}`."
+            ),
+            view=self,
+        )
+        await self.bot.sync_progress(updated, note=f"Selected: {chosen}")
+        if updated.thread_id:
+            thread = self.bot.get_channel(updated.thread_id)
+            if isinstance(thread, discord.abc.Messageable):
+                await thread.send(
+                    f"Selected **{chosen}** in `#approvals` — queued follow-up.",
+                    silent=SILENT_THREAD_UPDATES,
+                )
+
+    @discord.ui.button(label="Approve", style=discord.ButtonStyle.green, row=1)
     async def approve_button(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
@@ -495,7 +612,7 @@ class ApprovalView(discord.ui.View):
         if updated.status == "done":
             await self.bot.offer_git_commit(updated)
 
-    @discord.ui.button(label="Reject", style=discord.ButtonStyle.red)
+    @discord.ui.button(label="Reject", style=discord.ButtonStyle.red, row=1)
     async def reject_button(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
@@ -1007,9 +1124,10 @@ class AnvilBot(discord.Client):
                 a_files: list[discord.File] = (
                     ([attachment] if attachment is not None else []) + a_media
                 )
+                decision_options = extract_decision_options(output)
                 send_kwargs: dict[str, object] = {
                     "embed": embed,
-                    "view": ApprovalView(self, job.id),
+                    "view": ApprovalView(self, job.id, options=decision_options),
                 }
                 if a_files:
                     send_kwargs["files"] = a_files

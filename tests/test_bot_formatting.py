@@ -118,6 +118,67 @@ class TestBotFormatting(unittest.TestCase):
                 for f in files:
                     f.close()
 
+    def test_extract_decision_options_parses_numbered_choices(self) -> None:
+        output = (
+            "1. **Open Book + 4-Bar Chart (Book option):** [quadrel-logo-1-book.png](file:///a/1.png)\n"
+            "2. **2x2 Interlocking Tiles:**\n"
+            "3. **Isometric 3x3 Block Cube:**\n"
+            "4. **Owl Reading a Notebook:**\n"
+            "5. **Retro CRT Monitor + Chart:**\n"
+        )
+        opts = bot_mod.extract_decision_options(output)
+        self.assertEqual(
+            opts,
+            [
+                ("1", "Open Book + 4-Bar Chart (Book option)"),
+                ("2", "2x2 Interlocking Tiles"),
+                ("3", "Isometric 3x3 Block Cube"),
+                ("4", "Owl Reading a Notebook"),
+                ("5", "Retro CRT Monitor + Chart"),
+            ],
+        )
+        self.assertEqual(bot_mod.extract_decision_options("1. Only one item"), [])
+
+
+class TestApprovalViewOptions(unittest.IsolatedAsyncioTestCase):
+    async def test_select_option_queues_followup_and_disables_controls(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = QueueDB(Path(tmp) / "queue.db")
+            job = db.enqueue("Make 5 logos", "/tmp/quadrel", pipeline="product", stage="iterate")
+            claimed = db.claim_next_queued()
+            assert claimed is not None
+            db.mark_awaiting_approval(claimed.id, "1. Option A\n2. Option B")
+
+            bot = MagicMock()
+            bot.db = db
+            bot.sync_progress = AsyncMock()
+            bot.get_channel = MagicMock(return_value=None)
+
+            view = bot_mod.ApprovalView(
+                bot,
+                claimed.id,
+                options=[("1", "Option A"), ("2", "Option B")],
+            )
+            selects = [c for c in view.children if isinstance(c, discord.ui.Select)]
+            self.assertEqual(len(selects), 1)
+            self.assertEqual(len(selects[0].options), 2)
+
+            interaction = MagicMock()
+            interaction.user = MagicMock(id=bot_mod.OWNER_USER_ID or 1, mention="<@1>")
+            interaction.response = MagicMock()
+            interaction.response.edit_message = AsyncMock()
+            interaction.response.send_message = AsyncMock()
+
+            await view.handle_option_select(interaction, "2. Option B")
+
+            updated = db.get(claimed.id)
+            assert updated is not None
+            self.assertEqual(updated.status, "queued")
+            self.assertIn("Selected option: 2. Option B", updated.idea)
+            self.assertTrue(all(c.disabled for c in view.children))
+            interaction.response.edit_message.assert_awaited_once()
+            bot.sync_progress.assert_awaited_once()
+
 
 class TestProposalScanSafety(unittest.IsolatedAsyncioTestCase):
     def test_auto_scan_disabled_by_default(self) -> None:
