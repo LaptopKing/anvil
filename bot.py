@@ -18,6 +18,9 @@ from db import PIPELINES, STAGES, Job, QueueDB
 from router import detect_idea_route
 from runner import (
     compute_project_fingerprint,
+    get_git_change_report,
+    git_commit_all,
+    git_push_current_branch,
     is_quota_error,
     resolve_projects_root,
     run_stage,
@@ -52,6 +55,10 @@ PROPOSAL_GROWTH_COOLDOWN_HOURS = max(
 )
 PROPOSAL_MAX_PER_SCAN = max(1, int(os.environ.get("PROPOSAL_MAX_PER_SCAN", "3") or "3"))
 QUOTA_BACKOFF_MINUTES = max(15, int(os.environ.get("QUOTA_BACKOFF_MINUTES", "300") or "300"))
+SILENT_THREAD_UPDATES = (
+    os.environ.get("SILENT_THREAD_UPDATES", "true").strip().lower()
+    in ("1", "true", "yes", "on")
+)
 ANVIL_DIR = Path(__file__).resolve().parent
 DB_PATH = Path(__file__).parent / "queue.db"
 
@@ -197,6 +204,29 @@ def format_progress_embed(
     )
 
 
+def summarize_for_discord(body: str, budget: int) -> str:
+    """Condense long markdown into key headings/bullets so it reads cleanly on mobile."""
+    if len(body) <= budget:
+        return body
+
+    key_lines: list[str] = []
+    for raw_line in body.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith(("#", "- ", "* ", "1.", "2.", "3.", "4.", "5.")):
+            key_lines.append(stripped)
+
+    summary = "\n".join(key_lines) if len("\n".join(key_lines)) >= 80 else body
+    if len(summary) <= budget:
+        return summary
+
+    cut = summary.rfind("\n", 0, max(200, budget))
+    if cut < 200:
+        cut = budget
+    return summary[:cut].rstrip()
+
+
 def build_output_payload(
     title: str,
     header: str,
@@ -204,25 +234,163 @@ def build_output_payload(
     color: discord.Color,
     filename: str = "stage-output.md",
 ) -> tuple[discord.Embed, discord.File | None]:
-    """Render output as native Discord Markdown in an Embed, attaching full .md if longer."""
+    """Render concise Markdown in an Embed, attaching the full .md if longer."""
     body = output.strip() or "(no output)"
-    budget = EMBED_DESC_LIMIT - len(header) - 60
+    budget = EMBED_DESC_LIMIT - len(header) - 80
     attachment: discord.File | None = None
 
     if len(body) <= budget:
         desc = f"{header}\n\n{body}"
     else:
-        cut = body.rfind("\n", 0, max(200, budget))
-        if cut < 200:
-            cut = budget
-        excerpt = body[:cut].rstrip()
+        excerpt = summarize_for_discord(body, budget)
         desc = (
             f"{header}\n\n{excerpt}\n\n"
-            f"*Output exceeded {EMBED_DESC_LIMIT} chars — full text attached as `{filename}`.*"
+            f"*Summary shown ({len(body)} chars total) — full text attached as `{filename}`.*"
         )
         attachment = discord.File(io.BytesIO(body.encode("utf-8")), filename=filename)
 
     return discord.Embed(title=title, description=desc, color=color), attachment
+
+
+def format_git_report_embed(job: Job, report: dict[str, object]) -> discord.Embed:
+    """Build a concise git change report embed for #approvals."""
+    branch = str(report.get("branch", "HEAD"))
+    created = list(report.get("created") or [])  # type: ignore[arg-type]
+    modified = list(report.get("modified") or [])  # type: ignore[arg-type]
+    deleted = list(report.get("deleted") or [])  # type: ignore[arg-type]
+    diff_stat = str(report.get("diff_stat") or "")
+
+    sections: list[str] = [
+        f"**Dir:** `{job.work_dir}` · **Branch:** `{branch}`",
+    ]
+    if created:
+        items = "\n".join(f"- `{p}`" for p in created[:12])
+        extra = f"\n- *...and {len(created) - 12} more*" if len(created) > 12 else ""
+        sections.append(f"**Created ({len(created)}):**\n{items}{extra}")
+    if modified:
+        items = "\n".join(f"- `{p}`" for p in modified[:12])
+        extra = f"\n- *...and {len(modified) - 12} more*" if len(modified) > 12 else ""
+        sections.append(f"**Modified ({len(modified)}):**\n{items}{extra}")
+    if deleted:
+        items = "\n".join(f"- `{p}`" for p in deleted[:10])
+        sections.append(f"**Deleted ({len(deleted)}):**\n{items}")
+    if diff_stat:
+        sections.append(f"**Diff Stat:**\n```text\n{diff_stat[:900]}\n```")
+
+    desc = "\n\n".join(sections)[:EMBED_DESC_LIMIT]
+    return discord.Embed(
+        title=f"Job #{job.id} **[GIT COMMIT]** — Commit changes?",
+        description=desc,
+        color=discord.Color.blurple(),
+    )
+
+
+class GitPushView(discord.ui.View):
+    """Push/Skip buttons in #approvals after committing a job."""
+
+    def __init__(self, bot: AnvilBot, job: Job, remote_name: str) -> None:
+        super().__init__(timeout=None)
+        self.bot = bot
+        self.job = job
+        self.remote_name = remote_name
+
+    def _is_authorized(self, interaction: discord.Interaction) -> bool:
+        return OWNER_USER_ID is None or interaction.user.id == OWNER_USER_ID
+
+    @discord.ui.button(label="Push", style=discord.ButtonStyle.green)
+    async def push_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not self._is_authorized(interaction):
+            await interaction.response.send_message("Only the owner can push.", ephemeral=True)
+            return
+        for child in self.children:
+            child.disabled = True  # type: ignore[attr-defined]
+        ok, output = await asyncio.to_thread(
+            git_push_current_branch, Path(self.job.work_dir), self.remote_name
+        )
+        status = "**[PUSHED]**" if ok else "**[PUSH FAILED]**"
+        await interaction.response.edit_message(
+            content=f"{status} `{self.remote_name}` for Job #{self.job.id}:\n```text\n{output[:1200]}\n```",
+            view=self,
+        )
+
+    @discord.ui.button(label="Skip", style=discord.ButtonStyle.secondary)
+    async def skip_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not self._is_authorized(interaction):
+            await interaction.response.send_message("Only the owner can skip.", ephemeral=True)
+            return
+        for child in self.children:
+            child.disabled = True  # type: ignore[attr-defined]
+        await interaction.response.edit_message(
+            content=f"Skipped push for Job #{self.job.id}.",
+            view=self,
+        )
+
+
+class GitCommitView(discord.ui.View):
+    """Commit/Skip buttons in #approvals when a finished job has git changes."""
+
+    def __init__(self, bot: AnvilBot, job: Job) -> None:
+        super().__init__(timeout=None)
+        self.bot = bot
+        self.job = job
+
+    def _is_authorized(self, interaction: discord.Interaction) -> bool:
+        return OWNER_USER_ID is None or interaction.user.id == OWNER_USER_ID
+
+    @discord.ui.button(label="Commit", style=discord.ButtonStyle.green)
+    async def commit_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not self._is_authorized(interaction):
+            await interaction.response.send_message("Only the owner can commit.", ephemeral=True)
+            return
+        for child in self.children:
+            child.disabled = True  # type: ignore[attr-defined]
+        commit_msg = f"Anvil Job #{self.job.id}: {_clip_inline(self.job.idea, 64)}"
+        ok, output, remote_name = await asyncio.to_thread(
+            git_commit_all, Path(self.job.work_dir), commit_msg
+        )
+        if not ok:
+            await interaction.response.edit_message(
+                content=f"**[COMMIT FAILED]** Job #{self.job.id}:\n```text\n{output[:1200]}\n```",
+                view=self,
+            )
+            return
+
+        await interaction.response.edit_message(
+            content=f"**[COMMITTED]** Job #{self.job.id}:\n```text\n{output[:1200]}\n```",
+            view=self,
+        )
+        if remote_name:
+            approvals = self.bot.get_channel(APPROVALS_CHANNEL_ID)
+            if isinstance(approvals, discord.abc.Messageable):
+                push_embed = discord.Embed(
+                    title=f"Job #{self.job.id} **[GIT PUSH]** — Push to `{remote_name}`?",
+                    description=f"**Dir:** `{self.job.work_dir}`\n**Commit:** `{commit_msg}`",
+                    color=discord.Color.teal(),
+                )
+                await approvals.send(
+                    embed=push_embed,
+                    view=GitPushView(self.bot, self.job, remote_name),
+                )
+
+    @discord.ui.button(label="Skip", style=discord.ButtonStyle.secondary)
+    async def skip_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not self._is_authorized(interaction):
+            await interaction.response.send_message("Only the owner can skip.", ephemeral=True)
+            return
+        for child in self.children:
+            child.disabled = True  # type: ignore[attr-defined]
+        await interaction.response.edit_message(
+            content=f"Skipped git commit for Job #{self.job.id}.",
+            view=self,
+        )
 
 
 class ApprovalView(discord.ui.View):
@@ -262,6 +430,8 @@ class ApprovalView(discord.ui.View):
         )
         await interaction.response.edit_message(content=status_line, view=self)
         await self.bot.sync_progress(updated)
+        if updated.status == "done":
+            await self.bot.offer_git_commit(updated)
 
     @discord.ui.button(label="Reject", style=discord.ButtonStyle.red)
     async def reject_button(
@@ -453,6 +623,17 @@ class AnvilBot(discord.Client):
         sent = await channel.send(embed=embed)
         self.db.set_progress_message_id(job.id, sent.id)
 
+    async def offer_git_commit(self, job: Job) -> None:
+        """If job.work_dir is a dirty git repo, ask in #approvals to commit (then push)."""
+        report = await asyncio.to_thread(get_git_change_report, Path(job.work_dir))
+        if not report:
+            return
+        approvals = self.get_channel(APPROVALS_CHANNEL_ID)
+        if not isinstance(approvals, discord.abc.Messageable):
+            return
+        embed = format_git_report_embed(job, report)
+        await approvals.send(embed=embed, view=GitCommitView(self, job))
+
     async def on_message(self, message: discord.Message) -> None:
         if message.author.bot:
             return
@@ -562,7 +743,7 @@ class AnvilBot(discord.Client):
                 name=f"Job #{job.id} — {_clip_inline(idea or slug_source, 60)}"
             )
             self.db.set_thread_id(job.id, thread.id)
-            await thread.send(queued_msg)
+            await thread.send(queued_msg, silent=SILENT_THREAD_UPDATES)
         except discord.HTTPException:
             await message.reply(queued_msg)
         await self.sync_progress(job)
@@ -638,9 +819,35 @@ class AnvilBot(discord.Client):
                 )
             await self.sync_progress(job, elapsed_s=0.0, note="Starting...")
 
+            thread = self.get_channel(job.thread_id) if job.thread_id else None
+            stream_msg: discord.Message | None = None
+            stream_history: list[str] = []
+            if isinstance(thread, discord.abc.Messageable):
+                try:
+                    stream_msg = await thread.send(
+                        f"**[{job.stage.upper()}]** Running... (`00m 00s`)",
+                        silent=SILENT_THREAD_UPDATES,
+                    )
+                except discord.HTTPException:
+                    stream_msg = None
+
             async def _on_progress(elapsed_s: float, latest_line: str) -> None:
                 fresh = self.db.get(job.id) or job
                 await self.sync_progress(fresh, elapsed_s=elapsed_s, note=latest_line)
+                if stream_msg is not None:
+                    if latest_line and (not stream_history or stream_history[-1] != latest_line):
+                        stream_history.append(_clip_inline(latest_line, 180))
+                        if len(stream_history) > 8:
+                            del stream_history[:-8]
+                    lines_block = "\n".join(f"- {entry}" for entry in stream_history)
+                    body = (
+                        f"**[{job.stage.upper()}]** Running (`{_format_elapsed(elapsed_s)}`)\n"
+                        + (lines_block if lines_block else "- Waiting for agent output...")
+                    )
+                    try:
+                        await stream_msg.edit(content=body[:1950])
+                    except discord.HTTPException:
+                        pass
 
             ok, output, conv_id = await run_stage(job, on_progress=_on_progress)
             if conv_id and conv_id != (job.conversation_id or ""):
@@ -649,6 +856,11 @@ class AnvilBot(discord.Client):
             thread = self.get_channel(job.thread_id) if job.thread_id else None
 
             if not ok:
+                if stream_msg is not None:
+                    try:
+                        await stream_msg.edit(content=f"**[{job.stage.upper()}]** **[FAILED]**")
+                    except discord.HTTPException:
+                        pass
                 self.db.mark_failed(job.id, output)
                 failed_job = self.db.get(job.id) or job
                 await self.sync_progress(failed_job, note=output)
@@ -670,6 +882,8 @@ class AnvilBot(discord.Client):
                 for dest in (work_log, thread):
                     if isinstance(dest, discord.abc.Messageable):
                         kwargs: dict[str, object] = {"embed": embed}
+                        if dest is thread:
+                            kwargs["silent"] = SILENT_THREAD_UPDATES
                         if attachment is not None:
                             kwargs["file"] = discord.File(
                                 io.BytesIO(output.strip().encode("utf-8")),
@@ -678,6 +892,11 @@ class AnvilBot(discord.Client):
                         await dest.send(**kwargs)  # type: ignore[arg-type]
                 return
 
+            if stream_msg is not None:
+                try:
+                    await stream_msg.edit(content=f"**[{job.stage.upper()}]** **[DONE]**")
+                except discord.HTTPException:
+                    pass
             self.db.mark_awaiting_approval(job.id, output)
             awaiting_job = self.db.get(job.id) or job
             await self.sync_progress(awaiting_job, note="Waiting for approval in #approvals.")
@@ -690,7 +909,10 @@ class AnvilBot(discord.Client):
                     color=discord.Color.green(),
                     filename=f"job-{job.id}-{job.stage}.md",
                 )
-                t_kwargs: dict[str, object] = {"embed": t_embed}
+                t_kwargs: dict[str, object] = {
+                    "embed": t_embed,
+                    "silent": SILENT_THREAD_UPDATES,
+                }
                 if t_att is not None:
                     t_kwargs["file"] = t_att
                 await thread.send(**t_kwargs)  # type: ignore[arg-type]

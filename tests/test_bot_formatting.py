@@ -188,6 +188,33 @@ class TestProposalScanSafety(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bug_label, "BUG")
         self.assertEqual(bug_color, discord.Color.red())
 
+    def test_format_git_report_embed_lists_created_and_modified(self) -> None:
+        job = Job(
+            id=11,
+            idea="Simplify RSS form",
+            stage="iterate",
+            status="done",
+            work_dir="/tmp/getmynews",
+            last_output="ok",
+            created_at="2026-11-28T00:00:00+00:00",
+            updated_at="2026-11-28T00:00:00+00:00",
+        )
+        embed = bot_mod.format_git_report_embed(
+            job,
+            {
+                "branch": "main",
+                "created": ["src/new.ts"],
+                "modified": ["src/app.ts"],
+                "deleted": [],
+                "diff_stat": " src/app.ts | 4 ++--",
+            },
+        )
+        assert embed.title is not None and embed.description is not None
+        self.assertIn("**[GIT COMMIT]**", embed.title)
+        self.assertIn("Created (1)", embed.description)
+        self.assertIn("`src/new.ts`", embed.description)
+        self.assertIn("Modified (1)", embed.description)
+
 
 if __name__ == "__main__":
     unittest.main()

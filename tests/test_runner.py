@@ -1,3 +1,4 @@
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,6 +11,8 @@ from runner import (
     build_stage_command,
     compute_project_fingerprint,
     default_projects_root,
+    get_git_change_report,
+    git_commit_all,
     is_quota_error,
     parse_stream_json_line,
     resolve_projects_root,
@@ -88,6 +91,32 @@ class TestRunner(unittest.TestCase):
         _, tool_status, _ = parse_stream_json_line('{"type":"tool_use","name":"read_file"}')
         self.assertIn("read_file", tool_status or "")
 
+        nested_conv, nested_status, nested_final = parse_stream_json_line(
+            '{"type":"assistant","message":{"session_id":"sess-9","content":[{"type":"tool_use","name":"run_command"},{"type":"text","text":"Checking tests"}]}}'
+        )
+        self.assertEqual(nested_conv, "sess-9")
+        self.assertIn("run_command", nested_status or "")
+        self.assertEqual(nested_final, "Checking tests")
+
+        init_conv, init_status, _ = parse_stream_json_line(
+            '{"event":"init","conversation_id":"conv-agy-1","init":{"cwd":"/tmp"}}'
+        )
+        self.assertEqual(init_conv, "conv-agy-1")
+        self.assertIsNotNone(init_status)
+
+        step_conv, step_status, _ = parse_stream_json_line(
+            '{"event":"step_update","step_update":{"conversation_id":"conv-agy-1","state":"ACTIVE","step_type":"tool","tool_name":"read_file"}}'
+        )
+        self.assertEqual(step_conv, "conv-agy-1")
+        self.assertIn("read_file", step_status or "")
+
+        res_conv, res_status, res_final = parse_stream_json_line(
+            '{"event":"result","result":{"conversation_id":"conv-agy-1","status":"SUCCESS","response":"Changed app.py and 10 tests passed."}}'
+        )
+        self.assertEqual(res_conv, "conv-agy-1")
+        self.assertIsNone(res_status)
+        self.assertEqual(res_final, "Changed app.py and 10 tests passed.")
+
     def test_extract_proposal_payload_handles_direct_and_wrapped_json(self) -> None:
         direct = '{"has_proposal": true, "title": "T", "rationale": "R", "proposed_change": "C"}'
         self.assertEqual(_extract_proposal_payload(direct)["title"], "T")  # type: ignore[index]
@@ -112,6 +141,24 @@ class TestRunner(unittest.TestCase):
     def test_unknown_harness_raises(self) -> None:
         with self.assertRaises(ValueError):
             build_stage_command("unknown", "hi", Path("/tmp/demo"))
+
+    def test_git_change_report_and_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            self.assertIsNone(get_git_change_report(repo))
+            subprocess.run(["git", "-C", str(repo), "init"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+            (repo / "new.txt").write_text("hello\n", encoding="utf-8")
+
+            report = get_git_change_report(repo)
+            assert report is not None
+            self.assertIn("new.txt", report["created"])  # type: ignore[operator]
+
+            ok, _, remote = git_commit_all(repo, "Initial commit")
+            self.assertTrue(ok)
+            self.assertEqual(remote, "")
+            self.assertIsNone(get_git_change_report(repo))
 
 
 if __name__ == "__main__":

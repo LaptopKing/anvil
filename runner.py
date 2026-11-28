@@ -268,6 +268,78 @@ def compute_project_fingerprint(project_dir: Path) -> str:
     return f"fs:{digest}"
 
 
+def _run_git(work_dir: Path, *args: str, timeout: float = 15.0) -> tuple[bool, str]:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(work_dir), *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        out = "\n".join(p for p in (proc.stdout.strip(), proc.stderr.strip()) if p)
+        return proc.returncode == 0, out
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, str(exc)
+
+
+def get_git_change_report(work_dir: Path) -> dict[str, object] | None:
+    """Return branch, created/modified/deleted files, and diffstat if work_dir is a dirty git repo."""
+    ok, inside = _run_git(work_dir, "rev-parse", "--is-inside-work-tree")
+    if not ok or inside.strip() != "true":
+        return None
+    ok_status, status_out = _run_git(work_dir, "status", "--porcelain")
+    if not ok_status or not status_out.strip():
+        return None
+
+    created: list[str] = []
+    modified: list[str] = []
+    deleted: list[str] = []
+    for line in status_out.splitlines():
+        if len(line) < 4:
+            continue
+        code = line[:2]
+        path = line[3:].strip()
+        if "?" in code or "A" in code:
+            created.append(path)
+        elif "D" in code:
+            deleted.append(path)
+        else:
+            modified.append(path)
+
+    _, branch = _run_git(work_dir, "rev-parse", "--abbrev-ref", "HEAD")
+    _, diff_stat = _run_git(work_dir, "diff", "--stat")
+    return {
+        "branch": branch.strip() or "HEAD",
+        "created": created,
+        "modified": modified,
+        "deleted": deleted,
+        "diff_stat": diff_stat.strip(),
+    }
+
+
+def git_commit_all(work_dir: Path, message: str) -> tuple[bool, str, str]:
+    """Stage all changes and commit; return (ok, output, remote_name)."""
+    ok_add, add_out = _run_git(work_dir, "add", "-A")
+    if not ok_add:
+        return False, add_out or "git add failed", ""
+    ok_commit, commit_out = _run_git(work_dir, "commit", "-m", message)
+    if not ok_commit:
+        return False, commit_out or "git commit failed", ""
+    _, remotes = _run_git(work_dir, "remote")
+    remote_list = [r.strip() for r in remotes.splitlines() if r.strip()]
+    remote_name = "origin" if "origin" in remote_list else (remote_list[0] if remote_list else "")
+    return True, commit_out, remote_name
+
+
+def git_push_current_branch(work_dir: Path, remote_name: str = "origin") -> tuple[bool, str]:
+    """Push the current branch to remote_name (setting upstream if needed)."""
+    ok_branch, branch = _run_git(work_dir, "rev-parse", "--abbrev-ref", "HEAD")
+    branch_name = branch.strip() if ok_branch and branch.strip() else "HEAD"
+    ok_push, push_out = _run_git(work_dir, "push", "-u", remote_name, branch_name, timeout=30.0)
+    return ok_push, push_out or ("Pushed." if ok_push else "git push failed")
+
+
 def _extract_proposal_payload(raw_stdout: str) -> dict[str, object] | None:
     """Parse direct or envelope-wrapped JSON returned by a proposal harness."""
     text = raw_stdout.strip()
@@ -424,6 +496,37 @@ def build_proposal_command(
     return cmd
 
 
+def _extract_stream_text_and_tools(value: object) -> tuple[str | None, str | None]:
+    """Extract (text, tool_summary) from string, dict, or content-block list."""
+    if isinstance(value, str):
+        cleaned = value.strip()
+        return (cleaned or None), None
+    if isinstance(value, dict):
+        btype = str(value.get("type", "")).lower()
+        if btype in ("tool_use", "tool_call"):
+            name = value.get("name") or value.get("tool_name") or "tool"
+            return None, f"Running `{name}`..."
+        if btype == "thinking":
+            return None, "Thinking..."
+        for key in ("text", "content", "result"):
+            if key in value:
+                txt, tool = _extract_stream_text_and_tools(value[key])
+                if txt or tool:
+                    return txt, tool
+        return None, None
+    if isinstance(value, list):
+        texts: list[str] = []
+        tools: list[str] = []
+        for item in value:
+            txt, tool = _extract_stream_text_and_tools(item)
+            if txt:
+                texts.append(txt)
+            if tool:
+                tools.append(tool)
+        return ("\n".join(texts).strip() or None), (tools[-1] if tools else None)
+    return None, None
+
+
 def parse_stream_json_line(line: str) -> tuple[str | None, str | None, str | None]:
     """Extract (conversation_id, live_status, final_text) from one NDJSON line."""
     stripped = line.strip()
@@ -437,20 +540,62 @@ def parse_stream_json_line(line: str) -> tuple[str | None, str | None, str | Non
         return None, None, None
 
     conv_id: str | None = None
-    for key in ("conversation_id", "conversationId", "session_id", "sessionId"):
-        val = obj.get(key)
-        if isinstance(val, str) and val.strip():
-            conv_id = val.strip()
+    for source in (
+        obj,
+        obj.get("step_update"),
+        obj.get("result") if isinstance(obj.get("result"), dict) else None,
+        obj.get("message"),
+        obj.get("data"),
+    ):
+        if not isinstance(source, dict):
+            continue
+        for key in ("conversation_id", "conversationId", "session_id", "sessionId"):
+            val = source.get(key)
+            if isinstance(val, str) and val.strip():
+                conv_id = val.strip()
+                break
+        if conv_id:
             break
 
     live_status: str | None = None
     final_text: str | None = None
+    event_name = str(obj.get("event", "")).lower()
     event_type = str(obj.get("type", "")).lower()
 
+    if event_name == "result" and isinstance(obj.get("result"), dict):
+        res_obj = obj["result"]
+        resp = res_obj.get("response") or res_obj.get("text") or res_obj.get("content")
+        if isinstance(resp, str) and resp.strip():
+            final_text = resp.strip()
+        return conv_id, None, final_text
+
+    if event_name == "step_update" and isinstance(obj.get("step_update"), dict):
+        su = obj["step_update"]
+        step_type = str(su.get("step_type", "")).lower()
+        state = str(su.get("state", "")).lower()
+        if step_type == "tool":
+            tool_name = su.get("tool_name") or (
+                su.get("tool_info", {}).get("name")
+                if isinstance(su.get("tool_info"), dict)
+                else None
+            ) or "tool"
+            if state == "active":
+                live_status = f"Running `{tool_name}`..."
+        elif step_type == "agent_response":
+            delta = su.get("text_delta")
+            if isinstance(delta, str) and delta.strip():
+                live_status = delta.strip().splitlines()[-1][:180]
+        return conv_id, live_status, None
+
+    if event_name == "init":
+        return conv_id, "Session initialized...", None
+
     if event_type == "result":
-        res = obj.get("result") or obj.get("text") or obj.get("content")
-        if isinstance(res, str) and res.strip():
-            final_text = res.strip()
+        txt, _ = _extract_stream_text_and_tools(
+            obj.get("result") or obj.get("text") or obj.get("content") or obj.get("message")
+        )
+        if txt:
+            final_text = txt
     elif event_type in ("tool_use", "tool_call"):
         tool_name = obj.get("name") or obj.get("tool_name") or "tool"
         live_status = f"Running `{tool_name}`..."
@@ -465,12 +610,18 @@ def parse_stream_json_line(line: str) -> tuple[str | None, str | None, str | Non
             if names:
                 live_status = f"Using {', '.join(f'`{n}`' for n in names)}..."
 
-        content = obj.get("content") or obj.get("text") or obj.get("delta")
-        if isinstance(content, str) and content.strip():
-            if event_type in ("assistant", "message", "planner_response", "final"):
-                final_text = content.strip()
-            if not live_status:
-                live_status = content.strip().splitlines()[-1][:240]
+        for candidate_key in ("message", "content", "text", "delta", "data"):
+            if candidate_key not in obj:
+                continue
+            txt, tool = _extract_stream_text_and_tools(obj[candidate_key])
+            if tool and not live_status:
+                live_status = tool
+            if txt:
+                if event_type in ("assistant", "message", "planner_response", "final"):
+                    final_text = txt
+                if not live_status:
+                    live_status = txt.splitlines()[-1][:240]
+                break
 
     return conv_id, live_status, final_text
 
@@ -478,7 +629,7 @@ def parse_stream_json_line(line: str) -> tuple[str | None, str | None, str | Non
 async def run_stage(
     job: Job,
     on_progress: Callable[[float, str], Awaitable[None]] | None = None,
-    progress_interval: float = 8.0,
+    progress_interval: float = 4.0,
 ) -> tuple[bool, str, str]:
     """Run the configured agent harness for the given job's current stage."""
     work_dir = Path(job.work_dir)
@@ -514,6 +665,7 @@ async def run_stage(
         cwd=str(work_dir),
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        limit=10 * 1024 * 1024,
     )
 
     out_lines: list[str] = []
