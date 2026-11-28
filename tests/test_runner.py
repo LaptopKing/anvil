@@ -1,12 +1,17 @@
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from runner import (
     PROPOSAL_SCHEMA,
+    _extract_proposal_payload,
     build_proposal_command,
     build_stage_command,
+    compute_project_fingerprint,
     default_projects_root,
+    is_quota_error,
+    parse_stream_json_line,
     resolve_projects_root,
 )
 
@@ -45,6 +50,64 @@ class TestRunner(unittest.TestCase):
         assert cmd is not None
         self.assertEqual(cmd[0], "claude")
         self.assertIn(PROPOSAL_SCHEMA, cmd)
+
+    def test_agy_proposal_command_disables_slash_commands_and_caps_effort(self) -> None:
+        cmd = build_proposal_command("agy", "scan", Path("/tmp/demo"))
+        assert cmd is not None
+        self.assertIn("--disable-slash-commands", cmd)
+        self.assertIn("--effort", cmd)
+        self.assertIn("low", cmd)
+        self.assertIn("--print-timeout", cmd)
+
+        deep_cmd = build_proposal_command("agy", "scan", Path("/tmp/demo"), deep=True)
+        assert deep_cmd is not None
+        self.assertNotIn("--disable-slash-commands", deep_cmd)
+        self.assertIn("high", deep_cmd)
+
+    def test_stage_command_resume_and_stream_json_parser(self) -> None:
+        cmd = build_stage_command(
+            "agy",
+            "follow up",
+            Path("/tmp/demo"),
+            conversation_id="conv-123",
+            effort="high",
+        )
+        self.assertIn("stream-json", cmd)
+        self.assertIn("--conversation", cmd)
+        self.assertIn("conv-123", cmd)
+        self.assertIn("--effort", cmd)
+        self.assertIn("high", cmd)
+
+        conv, status, final = parse_stream_json_line(
+            '{"type":"result","conversation_id":"conv-xyz","result":"All tests passed."}'
+        )
+        self.assertEqual(conv, "conv-xyz")
+        self.assertEqual(final, "All tests passed.")
+        self.assertIsNone(status)
+
+        _, tool_status, _ = parse_stream_json_line('{"type":"tool_use","name":"read_file"}')
+        self.assertIn("read_file", tool_status or "")
+
+    def test_extract_proposal_payload_handles_direct_and_wrapped_json(self) -> None:
+        direct = '{"has_proposal": true, "title": "T", "rationale": "R", "proposed_change": "C"}'
+        self.assertEqual(_extract_proposal_payload(direct)["title"], "T")  # type: ignore[index]
+
+        wrapped = (
+            '{"type": "result", "structured_output": {"has_proposal": true, '
+            '"title": "Wrapped", "rationale": "R", "proposed_change": "C"}}'
+        )
+        self.assertEqual(_extract_proposal_payload(wrapped)["title"], "Wrapped")  # type: ignore[index]
+
+    def test_is_quota_error_and_fingerprint(self) -> None:
+        self.assertTrue(is_quota_error("RESOURCE_EXHAUSTED (code 429): Individual quota reached."))
+        self.assertFalse(is_quota_error("SyntaxError: invalid syntax"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "app.py").write_text("print(1)\n", encoding="utf-8")
+            fp1 = compute_project_fingerprint(root)
+            self.assertTrue(fp1.startswith("fs:"))
+            self.assertEqual(compute_project_fingerprint(root), fp1)
 
     def test_unknown_harness_raises(self) -> None:
         with self.assertRaises(ValueError):

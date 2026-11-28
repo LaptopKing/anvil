@@ -2,7 +2,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
 
@@ -13,13 +13,16 @@ os.environ.setdefault("WORK_LOG_CHANNEL_ID", "2")
 os.environ.setdefault("APPROVALS_CHANNEL_ID", "3")
 os.environ.setdefault("PROPOSALS_CHANNEL_ID", "4")
 
+import bot as bot_mod
 from bot import (
     EMBED_DESC_LIMIT,
+    AnvilBot,
     build_output_payload,
     format_progress_embed,
     is_image_attachment,
 )
-from db import Job
+from db import Job, QueueDB
+from runner import ProposalScanResult
 
 
 class TestBotFormatting(unittest.TestCase):
@@ -87,6 +90,103 @@ class TestBotFormatting(unittest.TestCase):
         txt.content_type = "text/plain"
         txt.filename = "notes.txt"
         self.assertFalse(is_image_attachment(txt))
+
+
+class TestProposalScanSafety(unittest.IsolatedAsyncioTestCase):
+    def test_auto_scan_disabled_by_default(self) -> None:
+        self.assertFalse(bot_mod.ENABLE_AUTO_PROPOSAL_SCAN)
+        self.assertEqual(bot_mod.PROPOSAL_SCAN_MINUTES, 0)
+
+    def test_select_scan_targets_skips_unchanged_pending_and_caps_count(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("alpha", "beta", "gamma", "delta"):
+                proj = root / name
+                proj.mkdir()
+                (proj / "main.py").write_text("print(1)\n", encoding="utf-8")
+
+            db = QueueDB(root / "queue.db")
+            db.create_proposal(str(root / "alpha"), "Existing", "Why", "Change")
+            beta_fp = bot_mod.compute_project_fingerprint(root / "beta")
+            db.record_project_scan(str(root / "beta"), beta_fp)
+
+            anvil = AnvilBot.__new__(AnvilBot)
+            anvil.db = db
+            anvil._quota_backoff_until = None
+
+            with patch.object(bot_mod, "PROJECTS_ROOT", root), patch.object(
+                bot_mod, "PROPOSAL_MAX_PER_SCAN", 1
+            ):
+                targets, skipped = anvil._select_scan_targets()
+
+            self.assertEqual(skipped, 2)  # alpha (pending proposal) + beta (unchanged)
+            self.assertEqual(len(targets), 1)
+            self.assertEqual(targets[0][0].name, "delta")
+
+    async def test_run_proposal_scan_aborts_immediately_on_quota_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("alpha", "beta"):
+                proj = root / name
+                proj.mkdir()
+                (proj / "main.py").write_text("print(1)\n", encoding="utf-8")
+
+            db = QueueDB(root / "queue.db")
+            anvil = AnvilBot.__new__(AnvilBot)
+            anvil.db = db
+            anvil._scan_lock = bot_mod.asyncio.Lock()
+            anvil._quota_backoff_until = None
+            fake_channel = MagicMock(spec=discord.TextChannel)
+            fake_channel.send = AsyncMock()
+            anvil.get_channel = MagicMock(return_value=fake_channel)  # type: ignore[method-assign]
+
+            scan_mock = AsyncMock(
+                return_value=ProposalScanResult(
+                    error="RESOURCE_EXHAUSTED (code 429)", quota_exhausted=True
+                )
+            )
+            with patch.object(bot_mod, "PROJECTS_ROOT", root), patch.object(
+                bot_mod, "scan_project_for_proposal", scan_mock
+            ):
+                summary = await anvil._run_proposal_scan()
+
+            self.assertEqual(scan_mock.await_count, 1)
+            self.assertIn("quota/rate limit", summary)
+            self.assertTrue(anvil._is_in_quota_backoff())
+
+    def test_collect_proposal_evidence_files_filters_paths_and_sets_image(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "webapp"
+            ev_dir = proj / ".anvil-proposals"
+            ev_dir.mkdir(parents=True)
+            img = ev_dir / "layout-bug.png"
+            vid = ev_dir / "repro.webm"
+            txt = ev_dir / "notes.txt"
+            img.write_bytes(b"\x89PNG\r\n\x1a\n")
+            vid.write_bytes(b"\x1a\x45\xdf\xa3")
+            txt.write_text("not media", encoding="utf-8")
+
+            files, first_img = bot_mod.collect_proposal_evidence_files(
+                [
+                    ".anvil-proposals/layout-bug.png",
+                    str(vid),
+                    str(txt),
+                    "/etc/passwd",
+                ],
+                proj,
+            )
+            self.assertEqual(len(files), 2)
+            self.assertEqual([f.filename for f in files], ["layout-bug.png", "repro.webm"])
+            self.assertEqual(first_img, "layout-bug.png")
+
+    def test_format_proposal_badge_colors_and_labels(self) -> None:
+        label, color = bot_mod.format_proposal_badge("ui_ux")
+        self.assertEqual(label, "UI/UX")
+        self.assertEqual(color, discord.Color.magenta())
+
+        bug_label, bug_color = bot_mod.format_proposal_badge("bug")
+        self.assertEqual(bug_label, "BUG")
+        self.assertEqual(bug_color, discord.Color.red())
 
 
 if __name__ == "__main__":

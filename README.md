@@ -14,7 +14,7 @@ A Discord bot and SQLite work queue for CLI coding agents (`agy`, `claude`, `cod
 | `#progress` | One live-updated progress bar per idea (`[■■□□] 2/4`), stage checklist, and elapsed time. |
 | `#work-log` | Online/offline notices and live start, failure, and completion updates. |
 | `#approvals` | Stage gate for your queued jobs. Renders Markdown natively and attaches `.md` files when long. |
-| `#proposals` | Separate gate for read-only improvement suggestions. Click **Approve Proposal** to queue an `iterate` job, or type `!scan` to run a check now. |
+| `#proposals` | Separate gate for two-tier suggestions (bugs/security/UX fixes first, then researched product/performance improvements). Type `!scan`, `!scan <project>`, or `!scan <project> --deep`. |
 
 ## Auto-Detection & Two Modes in `#ideas`
 
@@ -22,7 +22,8 @@ When you post in `#ideas`, Anvil reads project specs (`AGENTS.md`, `CLAUDE.md`, 
 
 - **Default (`feature` mode):** Runs `build` → `iterate`. If your message matches an existing project's specs or memory, it runs directly inside that project folder.
 - **Paid product (`product` mode):** Triggers automatically on monetization/validation phrasing (or when prefixed with `!product ` or `$ `), running `demand` → `build` → `content` → `iterate`.
-- **Manual overrides:** Prefix with `<folder>: <task>` to force an existing folder, or `!product ` / `$ ` to force `product` mode.
+- **Manual overrides:** Prefix with `<folder>: <task>` to force an existing folder, `!product ` / `$ ` for `product` mode, or `!fast ` / `!deep ` to control reasoning effort.
+- **Thread follow-ups:** Each `#ideas` message opens a Discord thread tied to its `agy` conversation (`--conversation`), so replying in the thread resumes the session.
 
 ## Stages
 
@@ -44,10 +45,15 @@ You can attach `.png`, `.jpg`, `.jpeg`, `.webp`, or `.gif` images to any message
 
 Set `AGENT_HARNESS` in `.env` to pick which CLI runs your queue:
 
-- `agy` (default) — runs `agy -p` in `--mode auto --sandbox` for stages and `--mode plan` for read-only proposals.
+- `agy` (default) — runs `agy -p` with `--mode accept-edits --sandbox` for stages and `--mode plan --disable-slash-commands --effort low --print-timeout 120s` for bounded read-only proposals.
 - `claude` — runs `claude -p` with `--permission-mode acceptEdits` for stages and `--permission-mode plan` for proposals.
 - `codex` — runs `codex exec --full-auto` for stages and `--sandbox read-only` for proposals.
 - `custom` — runs whatever command template you set in `AGENT_CMD` and `AGENT_PROPOSAL_CMD` using `{prompt}`, `{work_dir}`, and `{schema}`.
+
+## Quota & Controls
+
+- **Background proposal scans are disabled by default** (`ENABLE_AUTO_PROPOSAL_SCAN=false`, `PROPOSAL_SCAN_MINUTES=0`). Even when enabled, scans skip unchanged projects, skip projects with pending proposals, cap each sweep (`PROPOSAL_MAX_PER_SCAN=3`), and halt immediately with a 5-hour backoff (`QUOTA_BACKOFF_MINUTES=300`) on any `429` / `RESOURCE_EXHAUSTED` quota error.
+- **Commands in `#ideas` / `#proposals`:** `!status`, `!pause`, `!resume`, and `!scan [project] [--deep]`.
 
 ## Setup
 

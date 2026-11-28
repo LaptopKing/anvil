@@ -56,6 +56,15 @@ class TestIdeaRouter(unittest.TestCase):
                 r3 = detect_idea_route("Fix audio export crash", root, use_cephalo=True)
                 self.assertEqual(r3.project_dir, voice)
 
+            r4 = detect_idea_route("!deep !product voicepress: Add AI summary", root, use_cephalo=False)
+            self.assertEqual(r4.effort, "high")
+            self.assertEqual(r4.pipeline, "product")
+            self.assertEqual(r4.project_dir, voice)
+            self.assertEqual(r4.task, "Add AI summary")
+
+            r5 = detect_idea_route("!fast Quick typo fix", root, use_cephalo=False)
+            self.assertEqual(r5.effort, "low")
+
 
 if __name__ == "__main__":
     unittest.main()

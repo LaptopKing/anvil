@@ -7,6 +7,7 @@ import io
 import os
 import re
 import signal
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import discord
@@ -15,7 +16,13 @@ from dotenv import load_dotenv
 
 from db import PIPELINES, STAGES, Job, QueueDB
 from router import detect_idea_route
-from runner import resolve_projects_root, run_stage, scan_project_for_proposal
+from runner import (
+    compute_project_fingerprint,
+    is_quota_error,
+    resolve_projects_root,
+    run_stage,
+    scan_project_for_proposal,
+)
 
 load_dotenv()
 
@@ -31,13 +38,82 @@ PROGRESS_CHANNEL_ID = (
 )
 OWNER_USER_ID = int(os.environ["OWNER_USER_ID"]) if os.environ.get("OWNER_USER_ID") else None
 PROJECTS_ROOT = resolve_projects_root()
-PROPOSAL_SCAN_MINUTES = int(os.environ.get("PROPOSAL_SCAN_MINUTES", "60"))
+ENABLE_AUTO_PROPOSAL_SCAN = (
+    os.environ.get("ENABLE_AUTO_PROPOSAL_SCAN", "").strip().lower()
+    in ("1", "true", "yes", "on")
+)
+_RAW_SCAN_MINUTES = int(os.environ.get("PROPOSAL_SCAN_MINUTES", "0") or "0")
+PROPOSAL_SCAN_MINUTES = (
+    max(60, _RAW_SCAN_MINUTES) if (ENABLE_AUTO_PROPOSAL_SCAN and _RAW_SCAN_MINUTES > 0) else 0
+)
+PROPOSAL_COOLDOWN_HOURS = max(1, int(os.environ.get("PROPOSAL_COOLDOWN_HOURS", "24") or "24"))
+PROPOSAL_GROWTH_COOLDOWN_HOURS = max(
+    24, int(os.environ.get("PROPOSAL_GROWTH_COOLDOWN_HOURS", "72") or "72")
+)
+PROPOSAL_MAX_PER_SCAN = max(1, int(os.environ.get("PROPOSAL_MAX_PER_SCAN", "3") or "3"))
+QUOTA_BACKOFF_MINUTES = max(15, int(os.environ.get("QUOTA_BACKOFF_MINUTES", "300") or "300"))
+ANVIL_DIR = Path(__file__).resolve().parent
 DB_PATH = Path(__file__).parent / "queue.db"
 
 EMBED_DESC_LIMIT = 3900
 
 
 IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
+VIDEO_EXTENSIONS = (".mp4", ".webm", ".mov")
+EVIDENCE_EXTENSIONS = IMAGE_EXTENSIONS + VIDEO_EXTENSIONS
+MAX_EVIDENCE_BYTES = 25 * 1024 * 1024
+
+CATEGORY_META: dict[str, tuple[str, discord.Color]] = {
+    "bug": ("BUG", discord.Color.red()),
+    "security": ("SECURITY", discord.Color.dark_red()),
+    "ui_ux": ("UI/UX", discord.Color.magenta()),
+    "performance": ("PERFORMANCE", discord.Color.gold()),
+    "feature": ("FEATURE", discord.Color.teal()),
+}
+
+
+def format_proposal_badge(category: str) -> tuple[str, discord.Color]:
+    key = category.strip().lower()
+    if key in CATEGORY_META:
+        return CATEGORY_META[key]
+    label = (category.strip() or "improvement").upper()
+    return (label, discord.Color.blurple())
+
+
+def collect_proposal_evidence_files(
+    evidence_paths: list[str] | tuple[str, ...],
+    project_dir: Path,
+) -> tuple[list[discord.File], str | None]:
+    """Build Discord attachments for valid local screenshot/video evidence files."""
+    files: list[discord.File] = []
+    first_image_name: str | None = None
+    allowed_roots = (project_dir.resolve(), Path("/tmp").resolve())
+
+    for raw in evidence_paths:
+        if len(files) >= 4:
+            break
+        candidate = Path(str(raw).strip())
+        if not candidate.is_absolute():
+            candidate = project_dir / candidate
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            continue
+        if not any(resolved == root or root in resolved.parents for root in allowed_roots):
+            continue
+        if not resolved.is_file() or not resolved.name.lower().endswith(EVIDENCE_EXTENSIONS):
+            continue
+        try:
+            if resolved.stat().st_size > MAX_EVIDENCE_BYTES:
+                continue
+        except OSError:
+            continue
+
+        files.append(discord.File(resolved, filename=resolved.name))
+        if first_image_name is None and resolved.name.lower().endswith(IMAGE_EXTENSIONS):
+            first_image_name = resolved.name
+
+    return files, first_image_name
 
 
 def is_image_attachment(att: discord.Attachment) -> bool:
@@ -80,10 +156,11 @@ def format_progress_embed(
     filled = min(len(stages), completed + active)
     bar = "■" * filled + "□" * (len(stages) - filled)
 
+    status_label = job.status.replace("_", " ").upper()
     lines: list[str] = [
         f"**Task:** {_clip_inline(job.idea, 240)}",
         f"**Mode:** `{job.pipeline}` · **Dir:** `{job.work_dir}`",
-        f"**Progress:** `[{bar}]` {filled}/{len(stages)} · `{job.stage}` · **{job.status}**",
+        f"**Progress:** `[{bar}]` {filled}/{len(stages)} · `{job.stage}` · **[{status_label}]**",
     ]
     if elapsed_s is not None:
         lines.append(f"**Elapsed:** {_format_elapsed(elapsed_s)}")
@@ -91,15 +168,15 @@ def format_progress_embed(
     stage_lines: list[str] = []
     for i, stage_name in enumerate(stages):
         if job.status == "done" or i < idx:
-            mark = "✅"
+            mark = "**[DONE]**"
         elif i == idx and job.status == "running":
-            mark = "🔨"
+            mark = "**[RUNNING]**"
         elif i == idx and job.status == "awaiting_approval":
-            mark = "⏸️"
+            mark = "**[AWAITING]**"
         elif i == idx and job.status in ("failed", "rejected"):
-            mark = "❌"
+            mark = "**[FAILED]**"
         else:
-            mark = "⬜"
+            mark = "[PENDING]"
         stage_lines.append(f"{mark} `{stage_name}`")
     lines.append("\n".join(stage_lines))
 
@@ -285,24 +362,54 @@ class AnvilBot(discord.Client):
         self._scan_lock = asyncio.Lock()
         self._announced_online = False
         self._shutting_down = False
+        self._queue_paused = False
+        self._quota_backoff_until: datetime | None = None
+        self._interrupted_jobs: list[Job] = []
+
+    def _is_in_quota_backoff(self) -> bool:
+        if self._quota_backoff_until is None:
+            return False
+        if datetime.now(timezone.utc) >= self._quota_backoff_until:
+            self._quota_backoff_until = None
+            return False
+        return True
+
+    def _activate_quota_backoff(self) -> datetime:
+        until = datetime.now(timezone.utc) + timedelta(minutes=QUOTA_BACKOFF_MINUTES)
+        self._quota_backoff_until = until
+        return until
 
     async def setup_hook(self) -> None:
+        self._interrupted_jobs = self.db.fail_interrupted_running_jobs()
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
             loop.add_signal_handler(
                 sig, lambda s=sig: asyncio.create_task(self.graceful_shutdown(s))
             )
         self.process_queue.start()
-        self.scan_for_proposals.change_interval(minutes=PROPOSAL_SCAN_MINUTES)
-        self.scan_for_proposals.start()
+        if PROPOSAL_SCAN_MINUTES > 0:
+            self.scan_for_proposals.change_interval(minutes=PROPOSAL_SCAN_MINUTES)
+            self.scan_for_proposals.start()
 
     async def on_ready(self) -> None:
         print(f"Anvil connected as {self.user}")
         if not self._announced_online:
             self._announced_online = True
+            scan_mode = (
+                f"auto-scan every {PROPOSAL_SCAN_MINUTES}m (max {PROPOSAL_MAX_PER_SCAN}/sweep)"
+                if PROPOSAL_SCAN_MINUTES > 0
+                else "auto-scan disabled (use !scan)"
+            )
             work_log = self.get_channel(WORK_LOG_CHANNEL_ID)
             if isinstance(work_log, discord.abc.Messageable):
-                await work_log.send("Anvil is online and ready for action.")
+                await work_log.send(f"Anvil is online ({scan_mode}).")
+                if self._interrupted_jobs:
+                    ids = ", ".join(f"#{j.id}" for j in self._interrupted_jobs)
+                    await work_log.send(
+                        f"Marked interrupted running job(s) as failed on startup: {ids}."
+                    )
+            for job in self._interrupted_jobs:
+                await self.sync_progress(job, note="Marked failed after bot restart.")
 
     async def graceful_shutdown(self, sig: signal.Signals) -> None:
         if self._shutting_down:
@@ -352,10 +459,67 @@ class AnvilBot(discord.Client):
         if OWNER_USER_ID is not None and message.author.id != OWNER_USER_ID:
             return
 
-        if message.channel.id == PROPOSALS_CHANNEL_ID and message.content.strip() == "!scan":
-            await message.reply("Scanning projects for proposals...")
-            await self._run_proposal_scan()
+        content = message.content.strip()
+        if message.channel.id in (IDEAS_CHANNEL_ID, PROPOSALS_CHANNEL_ID):
+            if content == "!status":
+                counts = self.db.status_counts()
+                backoff_note = (
+                    f"active until {self._quota_backoff_until.isoformat()}"
+                    if self._is_in_quota_backoff() and self._quota_backoff_until
+                    else "none"
+                )
+                scan_note = (
+                    f"every {PROPOSAL_SCAN_MINUTES}m (max {PROPOSAL_MAX_PER_SCAN}/run)"
+                    if PROPOSAL_SCAN_MINUTES > 0
+                    else "disabled"
+                )
+                await message.reply(
+                    f"**Queue:** {'PAUSED' if self._queue_paused else 'active'} · "
+                    f"queued={counts['queued']}, running={counts['running']}, "
+                    f"awaiting_approval={counts['awaiting_approval']}, "
+                    f"pending_proposals={counts['pending_proposals']}\n"
+                    f"**Auto-scan:** {scan_note} · **Quota backoff:** {backoff_note}"
+                )
+                return
+            if content == "!pause":
+                self._queue_paused = True
+                await message.reply("Queue worker paused. Use `!resume` to resume.")
+                return
+            if content == "!resume":
+                self._queue_paused = False
+                self._quota_backoff_until = None
+                await message.reply("Queue worker resumed and quota backoff cleared.")
+                return
+
+        if message.channel.id == PROPOSALS_CHANNEL_ID and (
+            content == "!scan" or content.startswith("!scan ")
+        ):
+            raw_args = content[len("!scan") :].split()
+            deep = any(arg in ("--deep", "--research") for arg in raw_args)
+            target_parts = [arg for arg in raw_args if arg not in ("--deep", "--research")]
+            target = " ".join(target_parts).strip() or None
+            if self._is_in_quota_backoff():
+                await message.reply(
+                    "In quota backoff after an earlier rate-limit error. Run `!resume` first if your quota reset."
+                )
+                return
+            mode_label = " (deep research)" if deep else ""
+            await message.reply(
+                f"Scanning `{target}`{mode_label} for proposals..."
+                if target
+                else f"Scanning up to {PROPOSAL_MAX_PER_SCAN} project(s){mode_label} for proposals..."
+            )
+            summary = await self._run_proposal_scan(
+                target_project=target, force=target is not None, deep=deep
+            )
+            await message.reply(summary)
             return
+
+        if isinstance(message.channel, discord.Thread):
+            job = self.db.get_by_thread(message.channel.id)
+            if job is not None:
+                await self._handle_thread_followup(message, job)
+                return
 
         if message.channel.id != IDEAS_CHANNEL_ID:
             return
@@ -375,6 +539,40 @@ class AnvilBot(discord.Client):
             else PROJECTS_ROOT / _slugify(slug_source)
         )
 
+        saved_paths = await self._save_attachments(message, work_dir, image_attachments)
+        full_idea = self._build_idea_with_attachments(
+            idea or "Analyze the attached image(s) and propose next steps.",
+            saved_paths,
+        )
+
+        job = self.db.enqueue(
+            idea=full_idea,
+            work_dir=str(work_dir),
+            pipeline=pipeline,
+            effort=route.effort,
+        )
+        img_note = f" with {len(saved_paths)} image(s)" if saved_paths else ""
+        effort_note = f", effort=`{route.effort}`" if route.effort else ""
+        queued_msg = (
+            f"Queued job **#{job.id}** (`{job.pipeline}`, {route.reason}{effort_note}){img_note} "
+            f"at stage `{job.stage}` (`{work_dir}`). Reply in this thread anytime to steer or follow up."
+        )
+        try:
+            thread = await message.create_thread(
+                name=f"Job #{job.id} — {_clip_inline(idea or slug_source, 60)}"
+            )
+            self.db.set_thread_id(job.id, thread.id)
+            await thread.send(queued_msg)
+        except discord.HTTPException:
+            await message.reply(queued_msg)
+        await self.sync_progress(job)
+
+    async def _save_attachments(
+        self,
+        message: discord.Message,
+        work_dir: Path,
+        image_attachments: list[discord.Attachment],
+    ) -> list[Path]:
         saved_paths: list[Path] = []
         if image_attachments:
             att_dir = work_dir / ".anvil-attachments"
@@ -384,23 +582,46 @@ class AnvilBot(discord.Client):
                 dest = att_dir / f"{message.id}-{idx}-{safe_name}"
                 await att.save(dest)
                 saved_paths.append(dest)
+        return saved_paths
 
-        full_idea = idea or "Analyze the attached image(s) and propose next steps."
-        if saved_paths:
-            refs = "\n".join(f"- {p}" for p in saved_paths)
-            full_idea = f"{full_idea}\n\nAttached images (inspect these files):\n{refs}"
+    @staticmethod
+    def _build_idea_with_attachments(text: str, saved_paths: list[Path]) -> str:
+        if not saved_paths:
+            return text
+        refs = "\n".join(f"- {p}" for p in saved_paths)
+        return f"{text}\n\nAttached images (inspect these files):\n{refs}"
 
-        job = self.db.enqueue(idea=full_idea, work_dir=str(work_dir), pipeline=pipeline)
-        img_note = f" with {len(saved_paths)} image(s)" if saved_paths else ""
-        await message.reply(
-            f"Queued job **#{job.id}** (`{job.pipeline}`, {route.reason}){img_note} "
-            f"at stage `{job.stage}` (`{work_dir}`)."
+    async def _handle_thread_followup(self, message: discord.Message, job: Job) -> None:
+        raw = message.content.strip()
+        image_attachments = [att for att in message.attachments if is_image_attachment(att)]
+        if not raw and not image_attachments:
+            return
+        saved_paths = await self._save_attachments(
+            message, Path(job.work_dir), image_attachments
         )
-        await self.sync_progress(job)
+        followup_text = self._build_idea_with_attachments(
+            raw or "Inspect the attached image(s) and continue.",
+            saved_paths,
+        )
+        updated = self.db.queue_followup(job.id, followup_text)
+        if not updated:
+            await message.reply(
+                f"Job **#{job.id}** is currently `{job.status}`. Wait for this turn to finish before sending a follow-up."
+            )
+            return
+        await message.reply(
+            f"Queued follow-up on Job **#{job.id}** (`{updated.stage}`"
+            + (", resuming `agy` conversation)." if updated.conversation_id else ").")
+        )
+        await self.sync_progress(updated, note="Follow-up queued...")
 
     @tasks.loop(seconds=5)
     async def process_queue(self) -> None:
-        if self._worker_lock.locked():
+        if (
+            self._queue_paused
+            or self._is_in_quota_backoff()
+            or self._worker_lock.locked()
+        ):
             return
 
         async with self._worker_lock:
@@ -421,28 +642,58 @@ class AnvilBot(discord.Client):
                 fresh = self.db.get(job.id) or job
                 await self.sync_progress(fresh, elapsed_s=elapsed_s, note=latest_line)
 
-            ok, output = await run_stage(job, on_progress=_on_progress)
+            ok, output, conv_id = await run_stage(job, on_progress=_on_progress)
+            if conv_id and conv_id != (job.conversation_id or ""):
+                self.db.set_conversation_id(job.id, conv_id)
+
+            thread = self.get_channel(job.thread_id) if job.thread_id else None
+
             if not ok:
                 self.db.mark_failed(job.id, output)
                 failed_job = self.db.get(job.id) or job
                 await self.sync_progress(failed_job, note=output)
-                if isinstance(work_log, discord.abc.Messageable):
-                    embed, attachment = build_output_payload(
-                        title=f"Job #{job.id} failed at {job.stage}",
-                        header=f"**Idea:** {_clip_inline(job.idea, 240)}",
-                        output=output,
-                        color=discord.Color.red(),
-                        filename=f"job-{job.id}-{job.stage}-error.md",
-                    )
-                    kwargs: dict[str, object] = {"embed": embed}
-                    if attachment is not None:
-                        kwargs["file"] = attachment
-                    await work_log.send(**kwargs)  # type: ignore[arg-type]
+                if is_quota_error(output):
+                    self._queue_paused = True
+                    until = self._activate_quota_backoff()
+                    if isinstance(work_log, discord.abc.Messageable):
+                        await work_log.send(
+                            f"Quota/rate-limit error on job **#{job.id}**. "
+                            f"Paused queue worker until `{until.isoformat()}` (or `!resume`)."
+                        )
+                embed, attachment = build_output_payload(
+                    title=f"Job #{job.id} failed at {job.stage}",
+                    header=f"**Idea:** {_clip_inline(job.idea, 240)}",
+                    output=output,
+                    color=discord.Color.red(),
+                    filename=f"job-{job.id}-{job.stage}-error.md",
+                )
+                for dest in (work_log, thread):
+                    if isinstance(dest, discord.abc.Messageable):
+                        kwargs: dict[str, object] = {"embed": embed}
+                        if attachment is not None:
+                            kwargs["file"] = discord.File(
+                                io.BytesIO(output.strip().encode("utf-8")),
+                                filename=f"job-{job.id}-{job.stage}-error.md",
+                            )
+                        await dest.send(**kwargs)  # type: ignore[arg-type]
                 return
 
             self.db.mark_awaiting_approval(job.id, output)
             awaiting_job = self.db.get(job.id) or job
             await self.sync_progress(awaiting_job, note="Waiting for approval in #approvals.")
+
+            if isinstance(thread, discord.abc.Messageable):
+                t_embed, t_att = build_output_payload(
+                    title=f"Job #{job.id} — `{job.stage}` output",
+                    header=f"**Dir:** `{job.work_dir}`",
+                    output=output,
+                    color=discord.Color.green(),
+                    filename=f"job-{job.id}-{job.stage}.md",
+                )
+                t_kwargs: dict[str, object] = {"embed": t_embed}
+                if t_att is not None:
+                    t_kwargs["file"] = t_att
+                await thread.send(**t_kwargs)  # type: ignore[arg-type]
 
             if isinstance(approvals, discord.abc.Messageable):
                 embed, attachment = build_output_payload(
@@ -465,43 +716,166 @@ class AnvilBot(discord.Client):
 
     @tasks.loop(minutes=60)
     async def scan_for_proposals(self) -> None:
+        # Never burn requests immediately on startup; wait for the configured interval.
+        if self.scan_for_proposals.current_loop == 0:
+            return
+        if self._queue_paused or self._is_in_quota_backoff():
+            return
         await self._run_proposal_scan()
 
-    async def _run_proposal_scan(self) -> None:
-        if self._scan_lock.locked() or not PROJECTS_ROOT.exists():
-            return
+    def _select_scan_targets(
+        self,
+        target_project: str | None = None,
+        force: bool = False,
+    ) -> tuple[list[tuple[Path, str]], int]:
+        """Return [(project_dir, fingerprint), ...] eligible for scanning and skipped count."""
+        if not PROJECTS_ROOT.exists():
+            return [], 0
+
+        if target_project:
+            candidate = PROJECTS_ROOT / target_project
+            if not candidate.is_dir():
+                return [], 0
+            return [(candidate, compute_project_fingerprint(candidate))], 0
+
+        now = datetime.now(timezone.utc)
+        cutoff = now - timedelta(hours=PROPOSAL_COOLDOWN_HOURS)
+        growth_cutoff = now - timedelta(hours=PROPOSAL_GROWTH_COOLDOWN_HOURS)
+        eligible: list[tuple[Path, str]] = []
+        skipped = 0
+
+        for project_dir in sorted(PROJECTS_ROOT.iterdir()):
+            if not project_dir.is_dir() or project_dir.name.startswith("."):
+                continue
+            if project_dir.resolve() == ANVIL_DIR:
+                skipped += 1
+                continue
+            if not force and self.db.has_pending_proposal(str(project_dir)):
+                skipped += 1
+                continue
+
+            fingerprint = compute_project_fingerprint(project_dir)
+            if not force:
+                prev = self.db.get_project_scan(str(project_dir))
+                if prev is not None:
+                    prev_fp, prev_ts = prev
+                    try:
+                        prev_dt = datetime.fromisoformat(prev_ts)
+                    except ValueError:
+                        prev_dt = None
+                    if prev_fp and prev_fp == fingerprint:
+                        # Unchanged repos still get periodic product/growth ideation after growth_cutoff
+                        if prev_dt is None or prev_dt > growth_cutoff:
+                            skipped += 1
+                            continue
+                    elif prev_dt is not None and prev_dt > cutoff:
+                        skipped += 1
+                        continue
+
+            eligible.append((project_dir, fingerprint))
+            if len(eligible) >= PROPOSAL_MAX_PER_SCAN:
+                break
+
+        return eligible, skipped
+
+    async def _run_proposal_scan(
+        self,
+        target_project: str | None = None,
+        force: bool = False,
+        deep: bool = False,
+    ) -> str:
+        if self._scan_lock.locked():
+            return "Proposal scan already running."
+        if not PROJECTS_ROOT.exists():
+            return f"Projects root `{PROJECTS_ROOT}` does not exist."
+        if self._is_in_quota_backoff():
+            return "Skipped proposal scan: quota backoff active."
 
         proposals_channel = self.get_channel(PROPOSALS_CHANNEL_ID)
         if not isinstance(proposals_channel, discord.abc.Messageable):
-            return
+            return "Proposals channel unavailable."
 
         async with self._scan_lock:
-            for project_dir in sorted(PROJECTS_ROOT.iterdir()):
-                if not project_dir.is_dir() or project_dir.name.startswith("."):
+            targets, skipped = self._select_scan_targets(
+                target_project=target_project, force=force
+            )
+            if not targets:
+                if target_project:
+                    return f"Project `{target_project}` not found in `{PROJECTS_ROOT}`."
+                return f"No projects eligible for scanning (skipped {skipped})."
+
+            scanned = 0
+            created = 0
+            for project_dir, fingerprint in targets:
+                scanned += 1
+                recent_titles = self.db.recent_proposal_titles(str(project_dir))
+                result = await scan_project_for_proposal(
+                    project_dir,
+                    recent_titles=recent_titles,
+                    deep=deep,
+                )
+                if result.quota_exhausted:
+                    until = self._activate_quota_backoff()
+                    await proposals_channel.send(
+                        f"Stopped proposal scan after quota/rate-limit error on `{project_dir.name}`. "
+                        f"Backoff active until `{until.isoformat()}`."
+                    )
+                    return (
+                        f"Aborted on `{project_dir.name}` due to quota/rate limit "
+                        f"(scanned={scanned}, created={created})."
+                    )
+                if result.error:
                     continue
-                finding = await scan_project_for_proposal(project_dir)
+
+                self.db.record_project_scan(str(project_dir), fingerprint)
+                finding = result.proposal
                 if not finding:
                     continue
+
+                raw_evidence = finding.get("evidence_paths")
+                evidence_list = (
+                    [str(p) for p in raw_evidence if isinstance(p, str)]
+                    if isinstance(raw_evidence, list)
+                    else []
+                )
+                category = str(finding.get("category") or "improvement")
                 prop = self.db.create_proposal(
                     project_dir=str(project_dir),
                     title=str(finding["title"]),
                     rationale=str(finding["rationale"]),
                     proposed_change=str(finding["proposed_change"]),
+                    category=category,
+                    evidence_paths=evidence_list,
                 )
+                created += 1
+                badge_label, badge_color = format_proposal_badge(prop.category)
                 embed, attachment = build_output_payload(
-                    title=f"Proposal #{prop.id} — {prop.title}",
-                    header=f"**Project:** `{project_dir.name}`\n**Why:** {prop.rationale}",
+                    title=f"Proposal #{prop.id} [{badge_label}] — {prop.title}",
+                    header=(
+                        f"**Category:** **[{badge_label}]** · **Project:** `{project_dir.name}`\n"
+                        f"**Why:** {prop.rationale}"
+                    ),
                     output=prop.proposed_change,
-                    color=discord.Color.blurple(),
+                    color=badge_color,
                     filename=f"proposal-{prop.id}.md",
                 )
+                evidence_files, first_image = collect_proposal_evidence_files(
+                    prop.evidence_paths, project_dir
+                )
+                if first_image:
+                    embed.set_image(url=f"attachment://{first_image}")
+                all_files = ([attachment] if attachment is not None else []) + evidence_files
                 send_kwargs: dict[str, object] = {
                     "embed": embed,
                     "view": ProposalView(self, prop.id),
                 }
-                if attachment is not None:
-                    send_kwargs["file"] = attachment
+                if len(all_files) == 1:
+                    send_kwargs["file"] = all_files[0]
+                elif len(all_files) > 1:
+                    send_kwargs["files"] = all_files
                 await proposals_channel.send(**send_kwargs)  # type: ignore[arg-type]
+
+            return f"Scan complete: scanned={scanned}, skipped={skipped}, proposals_created={created}."
 
     @process_queue.before_loop
     async def before_process_queue(self) -> None:

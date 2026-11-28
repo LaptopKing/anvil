@@ -42,6 +42,7 @@ class IdeaRoute:
     task: str
     project_dir: Path | None
     reason: str
+    effort: str = ""
 
 
 def _tokenize(text: str) -> set[str]:
@@ -99,17 +100,27 @@ def detect_idea_route(
     projects_root: Path,
     use_cephalo: bool = True,
 ) -> IdeaRoute:
-    """Infer pipeline ('feature' vs 'product') and existing project directory."""
+    """Infer pipeline ('feature' vs 'product'), effort, and existing project directory."""
     text = raw_text.strip()
     explicit_pipeline: str | None = None
+    effort = ""
 
-    lowered = text.lower()
-    if lowered.startswith("!product "):
-        explicit_pipeline = "product"
-        text = text[len("!product ") :].strip()
-    elif text.startswith("$ "):
-        explicit_pipeline = "product"
-        text = text[2:].strip()
+    while True:
+        lowered = text.lower()
+        if lowered.startswith("!product "):
+            explicit_pipeline = "product"
+            text = text[len("!product ") :].strip()
+        elif text.startswith("$ "):
+            explicit_pipeline = "product"
+            text = text[2:].strip()
+        elif lowered.startswith("!fast "):
+            effort = "low"
+            text = text[len("!fast ") :].strip()
+        elif lowered.startswith("!deep "):
+            effort = "high"
+            text = text[len("!deep ") :].strip()
+        else:
+            break
 
     if ":" in text:
         prefix, rest = text.split(":", 1)
@@ -123,6 +134,7 @@ def detect_idea_route(
                     task=rest.strip() or text,
                     project_dir=candidate,
                     reason=f"explicit project prefix `{candidate_name}`",
+                    effort=effort,
                 )
 
     matched_dir: Path | None = None
@@ -164,4 +176,5 @@ def detect_idea_route(
         task=text,
         project_dir=matched_dir,
         reason=match_reason,
+        effort=effort,
     )

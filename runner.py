@@ -3,16 +3,28 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import platform
+import re
 import shlex
+import subprocess
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 from db import Job
+
+QUOTA_ERROR_MARKERS = (
+    "resource_exhausted",
+    "code 429",
+    "429",
+    "quota reached",
+    "usage limit",
+    "rate limit",
+)
 
 STYLE_GUARD = (
     "Apply plain, concrete naming and writing rules (no-ai-slop and anti-ai-writing "
@@ -83,11 +95,26 @@ PROPOSAL_SCHEMA = json.dumps(
         "type": "object",
         "properties": {
             "has_proposal": {"type": "boolean"},
+            "category": {
+                "type": "string",
+                "enum": ["bug", "security", "ui_ux", "performance", "feature"],
+            },
             "title": {"type": "string"},
             "rationale": {"type": "string"},
             "proposed_change": {"type": "string"},
+            "evidence_paths": {
+                "type": "array",
+                "items": {"type": "string"},
+            },
         },
-        "required": ["has_proposal", "title", "rationale", "proposed_change"],
+        "required": [
+            "has_proposal",
+            "category",
+            "title",
+            "rationale",
+            "proposed_change",
+            "evidence_paths",
+        ],
         "additionalProperties": False,
     }
 )
@@ -101,6 +128,15 @@ class HarnessSpec:
     proposal_args: tuple[str, ...] | None = None
 
 
+@dataclass(frozen=True)
+class ProposalScanResult:
+    """Outcome of a read-only proposal scan for one project directory."""
+
+    proposal: dict[str, object] | None = None
+    error: str = ""
+    quota_exhausted: bool = False
+
+
 HARNESSES: dict[str, HarnessSpec] = {
     "agy": HarnessSpec(
         stage_args=(
@@ -109,9 +145,11 @@ HARNESSES: dict[str, HarnessSpec] = {
             "{prompt}",
             "--mode",
             "accept-edits",
+            "--print-timeout",
+            "{stage_timeout}",
             "--sandbox",
             "--output-format",
-            "text",
+            "stream-json",
             "--add-dir",
             "{work_dir}",
         ),
@@ -121,6 +159,11 @@ HARNESSES: dict[str, HarnessSpec] = {
             "{prompt}",
             "--mode",
             "plan",
+            "--disable-slash-commands",
+            "--effort",
+            "low",
+            "--print-timeout",
+            "{proposal_timeout}",
             "--sandbox",
             "--output-format",
             "json",
@@ -175,11 +218,130 @@ def _format_args(template: tuple[str, ...], **values: str) -> list[str]:
     return [part.format(**values) for part in template]
 
 
+def is_quota_error(text: str) -> bool:
+    """Return True when CLI output indicates an API quota or rate-limit failure."""
+    lowered = text.lower()
+    return any(marker in lowered for marker in QUOTA_ERROR_MARKERS)
+
+
+def compute_project_fingerprint(project_dir: Path) -> str:
+    """Return a cheap fingerprint of project state so unchanged repos are not re-scanned."""
+    if not project_dir.is_dir():
+        return ""
+    if (project_dir / ".git").exists():
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(project_dir), "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            status = subprocess.run(
+                ["git", "-C", str(project_dir), "status", "--porcelain"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+            if proc.returncode == 0:
+                digest = hashlib.sha256(
+                    f"{proc.stdout.strip()}\n{status.stdout}".encode("utf-8", errors="replace")
+                ).hexdigest()[:16]
+                return f"git:{digest}"
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    entries: list[str] = []
+    try:
+        for child in sorted(project_dir.iterdir()):
+            if child.name.startswith(".") or child.name in ("node_modules", "__pycache__", ".venv", "venv"):
+                continue
+            try:
+                st = child.stat()
+                entries.append(f"{child.name}:{int(st.st_mtime)}:{st.st_size}")
+            except OSError:
+                continue
+    except OSError:
+        return ""
+    digest = hashlib.sha256("\n".join(entries).encode("utf-8")).hexdigest()[:16]
+    return f"fs:{digest}"
+
+
+def _extract_proposal_payload(raw_stdout: str) -> dict[str, object] | None:
+    """Parse direct or envelope-wrapped JSON returned by a proposal harness."""
+    text = raw_stdout.strip()
+    if not text:
+        return None
+
+    def _try_loads(candidate: str) -> object:
+        try:
+            return json.loads(candidate)
+        except json.JSONDecodeError:
+            return None
+
+    parsed = _try_loads(text)
+    if parsed is None:
+        fence_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
+        if fence_match:
+            parsed = _try_loads(fence_match.group(1))
+
+    if not isinstance(parsed, dict):
+        return None
+
+    if "has_proposal" in parsed:
+        return parsed
+
+    for key in ("structured_output", "output", "result"):
+        nested = parsed.get(key)
+        if isinstance(nested, dict) and "has_proposal" in nested:
+            return nested
+        if isinstance(nested, str):
+            nested_parsed = _extract_proposal_payload(nested)
+            if nested_parsed is not None:
+                return nested_parsed
+
+    return None
+
+
+def _append_agy_overrides(
+    cmd: list[str],
+    is_proposal: bool,
+    conversation_id: str = "",
+    effort: str = "",
+    deep_proposal: bool = False,
+) -> list[str]:
+    if conversation_id.strip():
+        cmd.extend(["--conversation", conversation_id.strip()])
+
+    eff = effort.strip() or ("" if is_proposal else os.environ.get("AGY_EFFORT", "").strip())
+    if is_proposal and deep_proposal:
+        model = os.environ.get("AGY_DEEP_MODEL", "").strip() or os.environ.get("AGY_MODEL", "").strip()
+        if not eff:
+            eff = "high"
+    elif is_proposal:
+        model = os.environ.get("AGY_PROPOSAL_MODEL", "").strip() or os.environ.get("AGY_MODEL", "").strip()
+    elif eff == "low":
+        model = os.environ.get("AGY_FAST_MODEL", "").strip() or os.environ.get("AGY_MODEL", "").strip()
+    elif eff == "high":
+        model = os.environ.get("AGY_DEEP_MODEL", "").strip() or os.environ.get("AGY_MODEL", "").strip()
+    else:
+        model = os.environ.get("AGY_MODEL", "").strip()
+
+    if model:
+        cmd.extend(["--model", model])
+    if eff:
+        cmd.extend(["--effort", eff])
+    return cmd
+
+
 def build_stage_command(
     harness: str,
     prompt: str,
     work_dir: Path,
     custom_cmd: str = "",
+    conversation_id: str = "",
+    effort: str = "",
 ) -> list[str]:
     """Build the argv list for running a job stage on the selected harness."""
     name = harness.strip().lower() or "agy"
@@ -193,7 +355,21 @@ def build_stage_command(
     if not spec:
         supported = ", ".join((*HARNESSES.keys(), "custom"))
         raise ValueError(f"Unsupported AGENT_HARNESS '{harness}'. Supported: {supported}")
-    return _format_args(spec.stage_args, prompt=prompt, work_dir=str(work_dir))
+    stage_timeout = os.environ.get("AGY_STAGE_TIMEOUT", "900s").strip() or "900s"
+    cmd = _format_args(
+        spec.stage_args,
+        prompt=prompt,
+        work_dir=str(work_dir),
+        stage_timeout=stage_timeout,
+    )
+    if name == "agy":
+        _append_agy_overrides(
+            cmd,
+            is_proposal=False,
+            conversation_id=conversation_id,
+            effort=effort,
+        )
+    return cmd
 
 
 def build_proposal_command(
@@ -201,6 +377,7 @@ def build_proposal_command(
     prompt: str,
     project_dir: Path,
     custom_cmd: str = "",
+    deep: bool = False,
 ) -> list[str] | None:
     """Build the argv list for a read-only proposal scan, or None if unsupported."""
     name = harness.strip().lower() or "agy"
@@ -213,28 +390,124 @@ def build_proposal_command(
     spec = HARNESSES.get(name)
     if not spec or not spec.proposal_args:
         return None
-    return _format_args(
+    if name == "agy" and deep:
+        deep_timeout = os.environ.get("AGY_DEEP_PROPOSAL_TIMEOUT", "600s").strip() or "600s"
+        cmd = [
+            "agy",
+            "-p",
+            prompt,
+            "--mode",
+            "plan",
+            "--print-timeout",
+            deep_timeout,
+            "--sandbox",
+            "--output-format",
+            "json",
+            "--json-schema",
+            PROPOSAL_SCHEMA,
+            "--add-dir",
+            str(project_dir),
+        ]
+        _append_agy_overrides(cmd, is_proposal=True, deep_proposal=True)
+        return cmd
+
+    proposal_timeout = os.environ.get("AGY_PROPOSAL_TIMEOUT", "120s").strip() or "120s"
+    cmd = _format_args(
         spec.proposal_args,
         prompt=prompt,
         work_dir=str(project_dir),
         schema=PROPOSAL_SCHEMA,
+        proposal_timeout=proposal_timeout,
     )
+    if name == "agy":
+        _append_agy_overrides(cmd, is_proposal=True, deep_proposal=False)
+    return cmd
+
+
+def parse_stream_json_line(line: str) -> tuple[str | None, str | None, str | None]:
+    """Extract (conversation_id, live_status, final_text) from one NDJSON line."""
+    stripped = line.strip()
+    if not stripped or not stripped.startswith("{"):
+        return None, stripped or None, None
+    try:
+        obj = json.loads(stripped)
+    except json.JSONDecodeError:
+        return None, stripped, None
+    if not isinstance(obj, dict):
+        return None, None, None
+
+    conv_id: str | None = None
+    for key in ("conversation_id", "conversationId", "session_id", "sessionId"):
+        val = obj.get(key)
+        if isinstance(val, str) and val.strip():
+            conv_id = val.strip()
+            break
+
+    live_status: str | None = None
+    final_text: str | None = None
+    event_type = str(obj.get("type", "")).lower()
+
+    if event_type == "result":
+        res = obj.get("result") or obj.get("text") or obj.get("content")
+        if isinstance(res, str) and res.strip():
+            final_text = res.strip()
+    elif event_type in ("tool_use", "tool_call"):
+        tool_name = obj.get("name") or obj.get("tool_name") or "tool"
+        live_status = f"Running `{tool_name}`..."
+    else:
+        tool_calls = obj.get("tool_calls")
+        if isinstance(tool_calls, list) and tool_calls:
+            names = [
+                str(tc.get("name", "tool"))
+                for tc in tool_calls[:3]
+                if isinstance(tc, dict)
+            ]
+            if names:
+                live_status = f"Using {', '.join(f'`{n}`' for n in names)}..."
+
+        content = obj.get("content") or obj.get("text") or obj.get("delta")
+        if isinstance(content, str) and content.strip():
+            if event_type in ("assistant", "message", "planner_response", "final"):
+                final_text = content.strip()
+            if not live_status:
+                live_status = content.strip().splitlines()[-1][:240]
+
+    return conv_id, live_status, final_text
 
 
 async def run_stage(
     job: Job,
     on_progress: Callable[[float, str], Awaitable[None]] | None = None,
     progress_interval: float = 8.0,
-) -> tuple[bool, str]:
+) -> tuple[bool, str, str]:
     """Run the configured agent harness for the given job's current stage."""
     work_dir = Path(job.work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
 
-    prompt_key = "build_product" if (job.stage == "build" and job.pipeline == "product") else job.stage
-    prompt = STAGE_PROMPTS[prompt_key].format(idea=job.idea)
+    is_followup = bool(job.conversation_id)
+    if is_followup:
+        prompt = (
+            f"Follow-up request from the user:\n{job.idea}\n\n"
+            f"{STYLE_GUARD}"
+        )
+    else:
+        prompt_key = (
+            "build_product"
+            if (job.stage == "build" and job.pipeline == "product")
+            else job.stage
+        )
+        prompt = STAGE_PROMPTS[prompt_key].format(idea=job.idea)
+
     harness = os.environ.get("AGENT_HARNESS", "agy")
     custom_cmd = os.environ.get("AGENT_CMD", "")
-    cmd = build_stage_command(harness, prompt, work_dir, custom_cmd=custom_cmd)
+    cmd = build_stage_command(
+        harness,
+        prompt,
+        work_dir,
+        custom_cmd=custom_cmd,
+        conversation_id=job.conversation_id or "",
+        effort=job.effort,
+    )
 
     proc = await asyncio.create_subprocess_exec(
         *cmd,
@@ -246,10 +519,17 @@ async def run_stage(
     out_lines: list[str] = []
     err_lines: list[str] = []
     last_line = ""
+    captured_conv_id = job.conversation_id or ""
+    final_stream_text = ""
+    is_stream_json = "--output-format" in cmd and "stream-json" in cmd
     start = time.monotonic()
 
-    async def _read_stream(stream: asyncio.StreamReader | None, target: list[str]) -> None:
-        nonlocal last_line
+    async def _read_stream(
+        stream: asyncio.StreamReader | None,
+        target: list[str],
+        parse_ndjson: bool = False,
+    ) -> None:
+        nonlocal last_line, captured_conv_id, final_stream_text
         if stream is None:
             return
         while True:
@@ -258,9 +538,18 @@ async def run_stage(
                 break
             line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
             target.append(line)
-            stripped = line.strip()
-            if stripped:
-                last_line = stripped
+            if parse_ndjson:
+                conv_id, live_status, final_text = parse_stream_json_line(line)
+                if conv_id:
+                    captured_conv_id = conv_id
+                if live_status:
+                    last_line = live_status
+                if final_text:
+                    final_stream_text = final_text
+            else:
+                stripped = line.strip()
+                if stripped:
+                    last_line = stripped
 
     async def _heartbeat() -> None:
         if on_progress is None:
@@ -273,8 +562,8 @@ async def run_stage(
 
     hb_task = asyncio.create_task(_heartbeat())
     await asyncio.gather(
-        _read_stream(proc.stdout, out_lines),
-        _read_stream(proc.stderr, err_lines),
+        _read_stream(proc.stdout, out_lines, parse_ndjson=is_stream_json),
+        _read_stream(proc.stderr, err_lines, parse_ndjson=False),
     )
     await proc.wait()
     hb_task.cancel()
@@ -283,33 +572,73 @@ async def run_stage(
     except asyncio.CancelledError:
         pass
 
-    out_text = "\n".join(out_lines).strip()
+    out_text = final_stream_text or "\n".join(out_lines).strip()
     err_text = "\n".join(err_lines).strip()
 
     if proc.returncode != 0:
         combined = "\n".join(part for part in (out_text, err_text) if part)
-        return False, combined or f"{cmd[0]} exited with code {proc.returncode}"
+        return False, combined or f"{cmd[0]} exited with code {proc.returncode}", captured_conv_id
 
-    return True, out_text or "(no output)"
+    return True, out_text or "(no output)", captured_conv_id
 
 
-async def scan_project_for_proposal(project_dir: Path) -> dict[str, object] | None:
-    """Inspect a project read-only and return one concrete improvement proposal, if any."""
+async def scan_project_for_proposal(
+    project_dir: Path,
+    recent_titles: list[str] | None = None,
+    deep: bool = False,
+) -> ProposalScanResult:
+    """Inspect a project read-only and return one concrete bugfix or growth proposal."""
     if not project_dir.is_dir():
-        return None
+        return ProposalScanResult()
 
     harness = os.environ.get("AGENT_HARNESS", "agy")
     custom_cmd = os.environ.get("AGENT_PROPOSAL_CMD", "")
+    avoid_block = ""
+    if recent_titles:
+        titles_list = "\n".join(f"- {t}" for t in recent_titles[:12])
+        avoid_block = f"\nDo NOT repeat any of these previously proposed titles:\n{titles_list}\n"
+
+    if deep:
+        mode_guidance = (
+            "You are in DEEP RESEARCH mode: inspect the codebase thoroughly, run read-only checks "
+            "or tests if helpful, and if logical, use web/deep research on this app's genre and "
+            "best-in-class alternatives to discover high-leverage improvements."
+        )
+    else:
+        mode_guidance = (
+            "Constraints: do NOT invoke subagents, do NOT run full test suites, and keep inspection "
+            "concise (key config, entry points, and core UX/pipeline files)."
+        )
+
+    evidence_dir = project_dir / ".anvil-proposals"
     prompt = (
-        f"Inspect the project in `{project_dir}` without modifying any files.\n"
-        "Find at most ONE concrete, high-value improvement (a bug, missing test, "
-        "broken conversion step, or security/checkout gap). If nothing stands out, "
-        "set has_proposal to false. Return ONLY JSON matching the schema.\n"
+        f"Inspect the project in `{project_dir}` without modifying any project source files.\n"
+        "NEVER implement or patch fixes directly; every bug, vulnerability, UI/UX issue, or "
+        "improvement must be returned as a proposal for human approval.\n"
+        f"{mode_guidance}\n"
+        "Two-tier evaluation:\n"
+        "1. First check for real vulnerabilities, bugs, obvious errors, or UI/UX mistakes.\n"
+        "   For UI/UX problems in a web/UI app, if you can reproduce the issue locally "
+        f"(e.g. Playwright/browser), save a screenshot (.png/.webp) or short video (.webm/.mp4/.gif) "
+        f"into `{evidence_dir}` (or `/tmp/anvil-evidence`) and include its path(s) in `evidence_paths`.\n"
+        "2. If none stand out (or if health looks solid), research/analyze the project's genre "
+        "and purpose and propose ONE concrete way to make it faster, more precise, more "
+        "interesting, or significantly better for the user.\n"
+        f"{avoid_block}"
+        "Set `evidence_paths` to `[]` if no screenshot/video was captured. "
+        "If nothing concrete stands out, set has_proposal to false. "
+        "Return ONLY JSON matching the schema.\n"
         f"{STYLE_GUARD}"
     )
-    cmd = build_proposal_command(harness, prompt, project_dir, custom_cmd=custom_cmd)
+    cmd = build_proposal_command(
+        harness,
+        prompt,
+        project_dir,
+        custom_cmd=custom_cmd,
+        deep=deep,
+    )
     if not cmd:
-        return None
+        return ProposalScanResult()
 
     proc = await asyncio.create_subprocess_exec(
         *cmd,
@@ -317,15 +646,24 @@ async def scan_project_for_proposal(project_dir: Path) -> dict[str, object] | No
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    stdout, _ = await proc.communicate()
+    stdout, stderr = await proc.communicate()
+    out_text = stdout.decode("utf-8", errors="replace").strip()
+    err_text = stderr.decode("utf-8", errors="replace").strip()
+    combined = "\n".join(part for part in (out_text, err_text) if part)
+
     if proc.returncode != 0:
-        return None
+        return ProposalScanResult(
+            error=combined or f"{cmd[0]} exited with code {proc.returncode}",
+            quota_exhausted=is_quota_error(combined),
+        )
 
-    try:
-        payload = json.loads(stdout.decode("utf-8", errors="replace"))
-    except json.JSONDecodeError:
-        return None
+    payload = _extract_proposal_payload(out_text)
+    if payload is None:
+        return ProposalScanResult(
+            error="Proposal output did not match expected JSON schema.",
+            quota_exhausted=is_quota_error(combined),
+        )
 
-    if not isinstance(payload, dict) or not payload.get("has_proposal"):
-        return None
-    return payload
+    if not payload.get("has_proposal"):
+        return ProposalScanResult()
+    return ProposalScanResult(proposal=payload)

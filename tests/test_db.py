@@ -95,10 +95,68 @@ class TestQueueDB(unittest.TestCase):
             rationale="Minor spacing tweak.",
             proposed_change="Adjust padding by 2px.",
         )
+        self.assertTrue(self.db.has_pending_proposal("/tmp/vat-sync"))
         rejected = self.db.reject_proposal(prop.id)
         assert rejected is not None
         self.assertEqual(rejected.status, "rejected")
+        self.assertFalse(self.db.has_pending_proposal("/tmp/vat-sync"))
         self.assertIsNone(self.db.claim_next_queued())
+
+    def test_scan_state_and_interrupted_job_recovery(self) -> None:
+        self.assertIsNone(self.db.get_project_scan("/tmp/demo"))
+        self.db.record_project_scan("/tmp/demo", "git:abc123")
+        recorded = self.db.get_project_scan("/tmp/demo")
+        assert recorded is not None
+        self.assertEqual(recorded[0], "git:abc123")
+
+        j1 = self.db.enqueue("Build feature", "/tmp/demo")
+        self.db.claim_next_queued()
+        recovered = self.db.fail_interrupted_running_jobs("Restarted")
+        self.assertEqual([j.id for j in recovered], [j1.id])
+        refreshed = self.db.get(j1.id)
+        assert refreshed is not None
+        self.assertEqual(refreshed.status, "failed")
+        counts = self.db.status_counts()
+        self.assertEqual(counts["failed"], 1)
+        self.assertEqual(counts["running"], 0)
+
+    def test_thread_conversation_followup_and_recent_titles(self) -> None:
+        job = self.db.enqueue("Improve RSS UX", "/tmp/getmynews", effort="high")
+        self.assertEqual(job.effort, "high")
+        self.db.set_thread_id(job.id, 999111)
+        self.db.set_conversation_id(job.id, "conv-abc-123")
+
+        by_thread = self.db.get_by_thread(999111)
+        assert by_thread is not None
+        self.assertEqual(by_thread.id, job.id)
+        self.assertEqual(by_thread.conversation_id, "conv-abc-123")
+
+        self.db.claim_next_queued()
+        self.assertIsNone(self.db.queue_followup(job.id, "Should wait"))
+        self.db.mark_awaiting_approval(job.id, "Done")
+        followed = self.db.queue_followup(job.id, "Also add OPML import")
+        assert followed is not None
+        self.assertEqual(followed.status, "queued")
+        self.assertEqual(followed.idea, "Also add OPML import")
+
+        self.db.create_proposal("/tmp/getmynews", "Idea One", "Why", "Change")
+        self.db.create_proposal("/tmp/getmynews", "Idea Two", "Why", "Change")
+        titles = self.db.recent_proposal_titles("/tmp/getmynews")
+        self.assertEqual(titles, ["Idea Two", "Idea One"])
+
+        ui_prop = self.db.create_proposal(
+            "/tmp/getmynews",
+            "Header overlaps on mobile",
+            "Nav wraps below 375px",
+            "Fix flex wrap",
+            category="ui_ux",
+            evidence_paths=["/tmp/getmynews/.anvil-proposals/nav.png"],
+        )
+        self.assertEqual(ui_prop.category, "ui_ux")
+        self.assertEqual(ui_prop.evidence_paths, ("/tmp/getmynews/.anvil-proposals/nav.png",))
+        approved_ui = self.db.approve_proposal(ui_prop.id)
+        assert approved_ui is not None
+        self.assertIn("/tmp/getmynews/.anvil-proposals/nav.png", approved_ui[1].idea)
 
 
 if __name__ == "__main__":
