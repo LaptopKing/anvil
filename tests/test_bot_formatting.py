@@ -490,5 +490,54 @@ class TestPersistentInteractions(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Selected option: 2. Editorial", u2.idea)
 
 
+class TestConcurrentQueueDispatch(unittest.IsolatedAsyncioTestCase):
+    async def test_dispatches_up_to_three_concurrent_jobs_and_starts_next_immediately(self) -> None:
+        import asyncio
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = QueueDB(Path(tmp) / "queue.db")
+            j1 = db.enqueue("Task 1", "/tmp/p1")
+            j2 = db.enqueue("Task 2", "/tmp/p2")
+            j3 = db.enqueue("Task 3", "/tmp/p3")
+            j4 = db.enqueue("Task 4", "/tmp/p4")
+
+            bot = MagicMock(spec=AnvilBot)
+            bot.db = db
+            bot._queue_paused = False
+            bot._shutting_down = False
+            bot._is_in_quota_backoff = MagicMock(return_value=False)
+            bot._dispatch_lock = asyncio.Lock()
+            bot._active_tasks = {}
+            bot._active_work_dirs = {}
+            bot._schedule_dispatch = lambda: AnvilBot._schedule_dispatch(bot)
+            bot._dispatch_queue = lambda: AnvilBot._dispatch_queue(bot)
+
+            started: list[int] = []
+            release_first = asyncio.Event()
+
+            async def fake_run(job: Job) -> None:
+                try:
+                    started.append(job.id)
+                    if job.id == j1.id:
+                        await release_first.wait()
+                    else:
+                        await asyncio.sleep(0.02)
+                finally:
+                    bot._active_tasks.pop(job.id, None)
+                    bot._active_work_dirs.pop(job.id, None)
+                    bot._schedule_dispatch()
+
+            bot._run_claimed_job = fake_run
+
+            await AnvilBot._dispatch_queue(bot)
+            await asyncio.sleep(0.01)
+            self.assertEqual(sorted(started), [j1.id, j2.id, j3.id])
+            self.assertEqual(len(bot._active_tasks), 3)
+
+            release_first.set()
+            await asyncio.sleep(0.05)
+            self.assertEqual(sorted(started), [j1.id, j2.id, j3.id, j4.id])
+
+
 if __name__ == "__main__":
     unittest.main()

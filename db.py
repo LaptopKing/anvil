@@ -184,6 +184,8 @@ class QueueDB:
         pipeline: str = "feature",
         effort: str = "",
         status: str = "queued",
+        thread_id: int | None = None,
+        conversation_id: str | None = None,
     ) -> Job:
         if pipeline not in PIPELINES:
             raise ValueError(f"Unknown pipeline: {pipeline}")
@@ -197,10 +199,24 @@ class QueueDB:
         with self._connect() as conn:
             cur = conn.execute(
                 """
-                INSERT INTO jobs (idea, stage, status, work_dir, last_output, created_at, updated_at, pipeline, effort)
-                VALUES (?, ?, ?, ?, '', ?, ?, ?, ?)
+                INSERT INTO jobs (
+                    idea, stage, status, work_dir, last_output,
+                    created_at, updated_at, pipeline, effort, thread_id, conversation_id
+                )
+                VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?)
                 """,
-                (idea.strip(), chosen_stage, status, work_dir, now, now, pipeline, effort.strip()),
+                (
+                    idea.strip(),
+                    chosen_stage,
+                    status,
+                    work_dir,
+                    now,
+                    now,
+                    pipeline,
+                    effort.strip(),
+                    thread_id,
+                    conversation_id.strip() if conversation_id else None,
+                ),
             )
             job_id = int(cur.lastrowid)
             row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
@@ -211,11 +227,16 @@ class QueueDB:
             row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
         return self._row_to_job(row) if row else None
 
-    def claim_next_queued(self) -> Job | None:
+    def claim_next_queued(self, exclude_work_dirs: set[str] | None = None) -> Job | None:
+        excluded = {d for d in (exclude_work_dirs or set()) if d}
         with self._connect() as conn:
-            row = conn.execute(
-                "SELECT * FROM jobs WHERE status = 'queued' ORDER BY id ASC LIMIT 1"
-            ).fetchone()
+            rows = conn.execute(
+                "SELECT * FROM jobs WHERE status = 'queued' ORDER BY id ASC"
+            ).fetchall()
+            row = next(
+                (r for r in rows if not excluded or r["work_dir"] not in excluded),
+                None,
+            )
             if not row:
                 return None
             now = _now()
@@ -227,6 +248,18 @@ class QueueDB:
                 "SELECT * FROM jobs WHERE id = ?", (row["id"],)
             ).fetchone()
         return self._row_to_job(updated)
+
+    def latest_thread_conversation_id(self, thread_id: int) -> str | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT conversation_id FROM jobs
+                WHERE thread_id = ? AND conversation_id IS NOT NULL AND conversation_id != ''
+                ORDER BY id DESC LIMIT 1
+                """,
+                (thread_id,),
+            ).fetchone()
+        return str(row["conversation_id"]) if row else None
 
     def set_progress_message_id(self, job_id: int, message_id: int) -> None:
         with self._connect() as conn:

@@ -187,6 +187,27 @@ class TestQueueDB(unittest.TestCase):
         assert cancelled is not None
         self.assertEqual(cancelled.status, "rejected")
 
+    def test_claim_next_queued_excludes_busy_work_dirs(self) -> None:
+        j1 = self.db.enqueue("Task 1", "/tmp/proj-a", thread_id=55)
+        j2 = self.db.enqueue("Task 2", "/tmp/proj-a", thread_id=55)
+        j3 = self.db.enqueue("Task 3", "/tmp/proj-b", thread_id=66)
+
+        c1 = self.db.claim_next_queued()
+        assert c1 is not None
+        self.assertEqual(c1.id, j1.id)
+        self.db.set_conversation_id(c1.id, "conv-55")
+
+        c2 = self.db.claim_next_queued(exclude_work_dirs={"/tmp/proj-a"})
+        assert c2 is not None
+        self.assertEqual(c2.id, j3.id)
+
+        self.assertIsNone(self.db.claim_next_queued(exclude_work_dirs={"/tmp/proj-a", "/tmp/proj-b"}))
+        self.assertEqual(self.db.latest_thread_conversation_id(55), "conv-55")
+
+        c3 = self.db.claim_next_queued()
+        assert c3 is not None
+        self.assertEqual(c3.id, j2.id)
+
 
 if __name__ == "__main__":
     unittest.main()

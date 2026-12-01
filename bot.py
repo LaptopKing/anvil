@@ -58,6 +58,7 @@ PROPOSAL_GROWTH_COOLDOWN_HOURS = max(
 )
 PROPOSAL_MAX_PER_SCAN = max(1, int(os.environ.get("PROPOSAL_MAX_PER_SCAN", "3") or "3"))
 QUOTA_BACKOFF_MINUTES = max(15, int(os.environ.get("QUOTA_BACKOFF_MINUTES", "300") or "300"))
+MAX_CONCURRENT_JOBS = max(1, int(os.environ.get("MAX_CONCURRENT_JOBS", "3") or "3"))
 SILENT_THREAD_UPDATES = (
     os.environ.get("SILENT_THREAD_UPDATES", "true").strip().lower()
     in ("1", "true", "yes", "on")
@@ -638,6 +639,7 @@ class ApprovalView(discord.ui.View):
             view=disabled_view,
         )
         await self.bot.sync_progress(updated, note=f"Selected: {chosen}")
+        self.bot._schedule_dispatch()
         if updated.thread_id:
             thread = self.bot.get_channel(updated.thread_id)
             if isinstance(thread, discord.abc.Messageable):
@@ -667,7 +669,9 @@ class ApprovalView(discord.ui.View):
         )
         await interaction.response.edit_message(content=status_line, view=disabled_view)
         await self.bot.sync_progress(updated)
-        if updated.status == "done":
+        if updated.status == "queued":
+            self.bot._schedule_dispatch()
+        elif updated.status == "done":
             await self.bot.offer_git_commit(updated)
 
     async def _on_reject(self, interaction: discord.Interaction) -> None:
@@ -742,6 +746,7 @@ class ProposalView(discord.ui.View):
             view=disabled_view,
         )
         await self.bot.sync_progress(job)
+        self.bot._schedule_dispatch()
 
     async def _on_reject(self, interaction: discord.Interaction) -> None:
         if not self._is_authorized(interaction):
@@ -900,7 +905,9 @@ class AnvilBot(discord.Client):
         intents.message_content = True
         super().__init__(intents=intents)
         self.db = QueueDB(DB_PATH)
-        self._worker_lock = asyncio.Lock()
+        self._dispatch_lock = asyncio.Lock()
+        self._active_tasks: dict[int, asyncio.Task[None]] = {}
+        self._active_work_dirs: dict[int, str] = {}
         self._scan_lock = asyncio.Lock()
         self._announced_online = False
         self._shutting_down = False
@@ -1039,6 +1046,8 @@ class AnvilBot(discord.Client):
         print(f"Received {sig.name}, shutting down...")
         self.process_queue.cancel()
         self.scan_for_proposals.cancel()
+        for task in list(self._active_tasks.values()):
+            task.cancel()
         try:
             work_log = self.get_channel(WORK_LOG_CHANNEL_ID)
             if isinstance(work_log, discord.abc.Messageable) and not self.is_closed():
@@ -1122,6 +1131,7 @@ class AnvilBot(discord.Client):
                 self._queue_paused = False
                 self._quota_backoff_until = None
                 await message.reply("Queue worker resumed and quota backoff cleared.")
+                self._schedule_dispatch()
                 return
 
         if message.channel.id == PROPOSALS_CHANNEL_ID and (
@@ -1237,6 +1247,7 @@ class AnvilBot(discord.Client):
             except discord.HTTPException:
                 await message.reply(queued_msg)
             await self.sync_progress(job)
+            self._schedule_dispatch()
             return
 
         staging_dir = PROJECTS_ROOT / ".anvil-inbox" / str(message.id)
@@ -1338,6 +1349,7 @@ class AnvilBot(discord.Client):
         updated = self.db.assign_project(job_id, str(chosen_dir), idea=updated_idea)
         if updated:
             await self.sync_progress(updated, note=f"Assigned to {chosen_dir.name}, queued...")
+            self._schedule_dispatch()
         return updated
 
     async def _handle_thread_followup(self, message: discord.Message, job: Job) -> None:
@@ -1389,10 +1401,28 @@ class AnvilBot(discord.Client):
             raw or "Inspect the attached image(s) and continue.",
             saved_paths,
         )
+        if job.status in ("queued", "running"):
+            queued_next = self.db.enqueue(
+                idea=followup_text,
+                work_dir=job.work_dir,
+                stage=job.stage,
+                pipeline=job.pipeline,
+                effort=job.effort,
+                thread_id=job.thread_id,
+                conversation_id=job.conversation_id,
+            )
+            await message.reply(
+                f"Queued next turn as Job **#{queued_next.id}** (`{queued_next.stage}`) "
+                "— it will start right away when the current turn finishes."
+            )
+            await self.sync_progress(queued_next, note="Queued behind active turn...")
+            self._schedule_dispatch()
+            return
+
         updated = self.db.queue_followup(job.id, followup_text)
         if not updated:
             await message.reply(
-                f"Job **#{job.id}** is currently `{job.status}`. Wait for this turn to finish before sending a follow-up."
+                f"Job **#{job.id}** is currently `{job.status}` and could not be queued."
             )
             return
         await message.reply(
@@ -1400,21 +1430,49 @@ class AnvilBot(discord.Client):
             + (", resuming `agy` conversation)." if updated.conversation_id else ").")
         )
         await self.sync_progress(updated, note="Follow-up queued...")
+        self._schedule_dispatch()
 
-    @tasks.loop(seconds=5)
-    async def process_queue(self) -> None:
+    def _schedule_dispatch(self) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(self._dispatch_queue())
+        except RuntimeError:
+            pass
+
+    async def _dispatch_queue(self) -> None:
         if (
             self._queue_paused
             or self._is_in_quota_backoff()
-            or self._worker_lock.locked()
+            or self._shutting_down
         ):
             return
 
-        async with self._worker_lock:
-            job = self.db.claim_next_queued()
-            if not job:
-                return
+        async with self._dispatch_lock:
+            while (
+                len(self._active_tasks) < MAX_CONCURRENT_JOBS
+                and not self._queue_paused
+                and not self._is_in_quota_backoff()
+                and not self._shutting_down
+            ):
+                busy_dirs = {d for d in self._active_work_dirs.values() if d}
+                job = self.db.claim_next_queued(exclude_work_dirs=busy_dirs)
+                if not job:
+                    break
+                if not job.conversation_id and job.thread_id:
+                    latest_conv = self.db.latest_thread_conversation_id(job.thread_id)
+                    if latest_conv:
+                        self.db.set_conversation_id(job.id, latest_conv)
+                        job = self.db.get(job.id) or job
+                self._active_work_dirs[job.id] = job.work_dir
+                task = asyncio.create_task(self._run_claimed_job(job))
+                self._active_tasks[job.id] = task
 
+    @tasks.loop(seconds=5)
+    async def process_queue(self) -> None:
+        await self._dispatch_queue()
+
+    async def _run_claimed_job(self, job: Job) -> None:
+        try:
             work_log = self.get_channel(WORK_LOG_CHANNEL_ID)
             approvals = self.get_channel(APPROVALS_CHANNEL_ID)
 
@@ -1558,6 +1616,10 @@ class AnvilBot(discord.Client):
                 if a_files:
                     send_kwargs["files"] = a_files
                 await approvals.send(**send_kwargs)  # type: ignore[arg-type]
+        finally:
+            self._active_tasks.pop(job.id, None)
+            self._active_work_dirs.pop(job.id, None)
+            self._schedule_dispatch()
 
     @tasks.loop(minutes=60)
     async def scan_for_proposals(self) -> None:
