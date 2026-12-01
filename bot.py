@@ -391,6 +391,24 @@ def format_git_report_embed(job: Job, report: dict[str, object]) -> discord.Embe
     )
 
 
+def _disable_view_for_interaction(
+    interaction: discord.Interaction, fallback_view: discord.ui.View
+) -> discord.ui.View:
+    """Disable all components on the interacted message (works even after bot restart)."""
+    msg = getattr(interaction, "message", None)
+    if msg is not None and isinstance(getattr(msg, "components", None), list):
+        try:
+            rebuilt = discord.ui.View.from_message(msg, timeout=None)
+            for child in rebuilt.children:
+                child.disabled = True  # type: ignore[attr-defined]
+            return rebuilt
+        except Exception:
+            pass
+    for child in fallback_view.children:
+        child.disabled = True  # type: ignore[attr-defined]
+    return fallback_view
+
+
 class GitPushView(discord.ui.View):
     """Push/Skip buttons in #approvals after committing a job."""
 
@@ -399,40 +417,47 @@ class GitPushView(discord.ui.View):
         self.bot = bot
         self.job = job
         self.remote_name = remote_name
+        self.add_item(
+            discord.ui.Button(
+                label="Push",
+                style=discord.ButtonStyle.green,
+                custom_id=f"anvil:git_push:{job.id}:{remote_name[:50]}",
+            )
+        )
+        self.add_item(
+            discord.ui.Button(
+                label="Skip",
+                style=discord.ButtonStyle.secondary,
+                custom_id=f"anvil:git_push_skip:{job.id}",
+            )
+        )
 
     def _is_authorized(self, interaction: discord.Interaction) -> bool:
         return OWNER_USER_ID is None or interaction.user.id == OWNER_USER_ID
 
-    @discord.ui.button(label="Push", style=discord.ButtonStyle.green)
-    async def push_button(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ) -> None:
+    async def _on_push(self, interaction: discord.Interaction) -> None:
         if not self._is_authorized(interaction):
             await interaction.response.send_message("Only the owner can push.", ephemeral=True)
             return
-        for child in self.children:
-            child.disabled = True  # type: ignore[attr-defined]
+        await interaction.response.defer()
+        disabled_view = _disable_view_for_interaction(interaction, self)
         ok, output = await asyncio.to_thread(
             git_push_current_branch, Path(self.job.work_dir), self.remote_name
         )
         status = "**[PUSHED]**" if ok else "**[PUSH FAILED]**"
-        await interaction.response.edit_message(
+        await interaction.edit_original_response(
             content=f"{status} `{self.remote_name}` for Job #{self.job.id}:\n```text\n{output[:1200]}\n```",
-            view=self,
+            view=disabled_view,
         )
 
-    @discord.ui.button(label="Skip", style=discord.ButtonStyle.secondary)
-    async def skip_button(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ) -> None:
+    async def _on_skip(self, interaction: discord.Interaction) -> None:
         if not self._is_authorized(interaction):
             await interaction.response.send_message("Only the owner can skip.", ephemeral=True)
             return
-        for child in self.children:
-            child.disabled = True  # type: ignore[attr-defined]
+        disabled_view = _disable_view_for_interaction(interaction, self)
         await interaction.response.edit_message(
             content=f"Skipped push for Job #{self.job.id}.",
-            view=self,
+            view=disabled_view,
         )
 
 
@@ -443,33 +468,44 @@ class GitCommitView(discord.ui.View):
         super().__init__(timeout=None)
         self.bot = bot
         self.job = job
+        self.add_item(
+            discord.ui.Button(
+                label="Commit",
+                style=discord.ButtonStyle.green,
+                custom_id=f"anvil:git_commit:{job.id}",
+            )
+        )
+        self.add_item(
+            discord.ui.Button(
+                label="Skip",
+                style=discord.ButtonStyle.secondary,
+                custom_id=f"anvil:git_commit_skip:{job.id}",
+            )
+        )
 
     def _is_authorized(self, interaction: discord.Interaction) -> bool:
         return OWNER_USER_ID is None or interaction.user.id == OWNER_USER_ID
 
-    @discord.ui.button(label="Commit", style=discord.ButtonStyle.green)
-    async def commit_button(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ) -> None:
+    async def _on_commit(self, interaction: discord.Interaction) -> None:
         if not self._is_authorized(interaction):
             await interaction.response.send_message("Only the owner can commit.", ephemeral=True)
             return
-        for child in self.children:
-            child.disabled = True  # type: ignore[attr-defined]
+        await interaction.response.defer()
+        disabled_view = _disable_view_for_interaction(interaction, self)
         commit_msg = f"Anvil Job #{self.job.id}: {_clip_inline(self.job.idea, 64)}"
         ok, output, remote_name = await asyncio.to_thread(
             git_commit_all, Path(self.job.work_dir), commit_msg
         )
         if not ok:
-            await interaction.response.edit_message(
+            await interaction.edit_original_response(
                 content=f"**[COMMIT FAILED]** Job #{self.job.id}:\n```text\n{output[:1200]}\n```",
-                view=self,
+                view=disabled_view,
             )
             return
 
-        await interaction.response.edit_message(
+        await interaction.edit_original_response(
             content=f"**[COMMITTED]** Job #{self.job.id}:\n```text\n{output[:1200]}\n```",
-            view=self,
+            view=disabled_view,
         )
         if remote_name:
             approvals = self.bot.get_channel(APPROVALS_CHANNEL_ID)
@@ -484,18 +520,14 @@ class GitCommitView(discord.ui.View):
                     view=GitPushView(self.bot, self.job, remote_name),
                 )
 
-    @discord.ui.button(label="Skip", style=discord.ButtonStyle.secondary)
-    async def skip_button(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ) -> None:
+    async def _on_skip(self, interaction: discord.Interaction) -> None:
         if not self._is_authorized(interaction):
             await interaction.response.send_message("Only the owner can skip.", ephemeral=True)
             return
-        for child in self.children:
-            child.disabled = True  # type: ignore[attr-defined]
+        disabled_view = _disable_view_for_interaction(interaction, self)
         await interaction.response.edit_message(
             content=f"Skipped git commit for Job #{self.job.id}.",
-            view=self,
+            view=disabled_view,
         )
 
 
@@ -505,7 +537,7 @@ REJECT_OPTION_VALUE = "__reject__"
 class _DecisionOptionSelect(discord.ui.Select):
     """Dropdown in #approvals to pick one of the agent's listed options (or Reject)."""
 
-    def __init__(self, parent_view: ApprovalView, options: list[tuple[str, str]]) -> None:
+    def __init__(self, job_id: int, options: list[tuple[str, str]]) -> None:
         select_options = [
             discord.SelectOption(
                 label=f"{num}. {label}"[:100],
@@ -526,11 +558,8 @@ class _DecisionOptionSelect(discord.ui.Select):
             max_values=1,
             options=select_options,
             row=0,
+            custom_id=f"anvil:opt:{job_id}",
         )
-        self.parent_view = parent_view
-
-    async def callback(self, interaction: discord.Interaction) -> None:
-        await self.parent_view.handle_option_select(interaction, self.values[0])
 
 
 class ApprovalView(discord.ui.View):
@@ -547,19 +576,24 @@ class ApprovalView(discord.ui.View):
         self.db = bot.db
         self.job_id = job_id
         if options and len(options) >= 2:
-            self.add_item(_DecisionOptionSelect(self, options))
+            self.add_item(_DecisionOptionSelect(job_id, options))
         else:
-            approve_btn = discord.ui.Button(
-                label="Approve", style=discord.ButtonStyle.green, row=1
+            self.add_item(
+                discord.ui.Button(
+                    label="Approve",
+                    style=discord.ButtonStyle.green,
+                    row=1,
+                    custom_id=f"anvil:approve:{job_id}",
+                )
             )
-            approve_btn.callback = self._on_approve  # type: ignore[method-assign]
-            self.add_item(approve_btn)
-
-            reject_btn = discord.ui.Button(
-                label="Reject", style=discord.ButtonStyle.red, row=1
+            self.add_item(
+                discord.ui.Button(
+                    label="Reject",
+                    style=discord.ButtonStyle.red,
+                    row=1,
+                    custom_id=f"anvil:reject:{job_id}",
+                )
             )
-            reject_btn.callback = self._on_reject  # type: ignore[method-assign]
-            self.add_item(reject_btn)
 
     def _is_authorized(self, interaction: discord.Interaction) -> bool:
         return OWNER_USER_ID is None or interaction.user.id == OWNER_USER_ID
@@ -594,15 +628,14 @@ class ApprovalView(discord.ui.View):
             )
             return
 
-        for child in self.children:
-            child.disabled = True  # type: ignore[attr-defined]
+        disabled_view = _disable_view_for_interaction(interaction, self)
 
         await interaction.response.edit_message(
             content=(
                 f"Selected **{chosen}** by {interaction.user.mention}. "
                 f"Queued follow-up on stage `{updated.stage}`."
             ),
-            view=self,
+            view=disabled_view,
         )
         await self.bot.sync_progress(updated, note=f"Selected: {chosen}")
         if updated.thread_id:
@@ -625,15 +658,14 @@ class ApprovalView(discord.ui.View):
             )
             return
 
-        for child in self.children:
-            child.disabled = True  # type: ignore[attr-defined]
+        disabled_view = _disable_view_for_interaction(interaction, self)
 
         status_line = (
             f"Approved by {interaction.user.mention}. Job #{updated.id} is finished (`done`)."
             if updated.status == "done"
             else f"Approved by {interaction.user.mention}. Queued stage `{updated.stage}`."
         )
-        await interaction.response.edit_message(content=status_line, view=self)
+        await interaction.response.edit_message(content=status_line, view=disabled_view)
         await self.bot.sync_progress(updated)
         if updated.status == "done":
             await self.bot.offer_git_commit(updated)
@@ -652,12 +684,11 @@ class ApprovalView(discord.ui.View):
             )
             return
 
-        for child in self.children:
-            child.disabled = True  # type: ignore[attr-defined]
+        disabled_view = _disable_view_for_interaction(interaction, self)
 
         await interaction.response.edit_message(
             content=f"Rejected by {interaction.user.mention}. Job #{updated.id} stopped.",
-            view=self,
+            view=disabled_view,
         )
         await self.bot.sync_progress(updated, note=f"Rejected by {interaction.user.name}")
 
@@ -670,14 +701,25 @@ class ProposalView(discord.ui.View):
         self.bot = bot
         self.db = bot.db
         self.proposal_id = proposal_id
+        self.add_item(
+            discord.ui.Button(
+                label="Approve Proposal",
+                style=discord.ButtonStyle.green,
+                custom_id=f"anvil:prop_approve:{proposal_id}",
+            )
+        )
+        self.add_item(
+            discord.ui.Button(
+                label="Reject Proposal",
+                style=discord.ButtonStyle.red,
+                custom_id=f"anvil:prop_reject:{proposal_id}",
+            )
+        )
 
     def _is_authorized(self, interaction: discord.Interaction) -> bool:
         return OWNER_USER_ID is None or interaction.user.id == OWNER_USER_ID
 
-    @discord.ui.button(label="Approve Proposal", style=discord.ButtonStyle.green)
-    async def approve_button(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ) -> None:
+    async def _on_approve(self, interaction: discord.Interaction) -> None:
         if not self._is_authorized(interaction):
             await interaction.response.send_message("Only the owner can approve.", ephemeral=True)
             return
@@ -690,22 +732,18 @@ class ProposalView(discord.ui.View):
             return
 
         prop, job = result
-        for child in self.children:
-            child.disabled = True  # type: ignore[attr-defined]
+        disabled_view = _disable_view_for_interaction(interaction, self)
 
         await interaction.response.edit_message(
             content=(
                 f"Approved proposal **#{prop.id}** ({prop.title}). "
                 f"Queued as Job **#{job.id}** (`{job.stage}`)."
             ),
-            view=self,
+            view=disabled_view,
         )
         await self.bot.sync_progress(job)
 
-    @discord.ui.button(label="Reject Proposal", style=discord.ButtonStyle.red)
-    async def reject_button(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ) -> None:
+    async def _on_reject(self, interaction: discord.Interaction) -> None:
         if not self._is_authorized(interaction):
             await interaction.response.send_message("Only the owner can reject.", ephemeral=True)
             return
@@ -717,18 +755,16 @@ class ProposalView(discord.ui.View):
             )
             return
 
-        for child in self.children:
-            child.disabled = True  # type: ignore[attr-defined]
+        disabled_view = _disable_view_for_interaction(interaction, self)
 
         await interaction.response.edit_message(
             content=f"Rejected proposal **#{prop.id}** ({prop.title}).",
-            view=self,
+            view=disabled_view,
         )
 
 
 class _ProjectSelect(discord.ui.Select):
-    def __init__(self, parent_view: ProjectRouteView, project_names: list[str]) -> None:
-        self.parent_view = parent_view
+    def __init__(self, job_id: int, project_names: list[str]) -> None:
         options = [
             discord.SelectOption(label=name[:100], value=name[:100])
             for name in project_names[:25]
@@ -738,10 +774,8 @@ class _ProjectSelect(discord.ui.Select):
             min_values=1,
             max_values=1,
             options=options,
+            custom_id=f"anvil:route_pick:{job_id}",
         )
-
-    async def callback(self, interaction: discord.Interaction) -> None:
-        await self.parent_view.handle_pick_existing(interaction, self.values[0])
 
 
 class ProjectRouteView(discord.ui.View):
@@ -759,28 +793,25 @@ class ProjectRouteView(discord.ui.View):
         self.job_id = job_id
         self.suggested_slug = slugify_project_name(suggested_slug)
         if project_names:
-            self.add_item(_ProjectSelect(self, project_names))
+            self.add_item(_ProjectSelect(job_id, project_names))
 
-        create_btn = discord.ui.Button(
-            label=f"Create new: {self.suggested_slug[:50]}",
-            style=discord.ButtonStyle.primary,
+        self.add_item(
+            discord.ui.Button(
+                label=f"Create new: {self.suggested_slug[:50]}",
+                style=discord.ButtonStyle.primary,
+                custom_id=f"anvil:route_new:{job_id}:{self.suggested_slug[:50]}",
+            )
         )
-        create_btn.callback = self._on_create_new  # type: ignore[method-assign]
-        self.add_item(create_btn)
-
-        cancel_btn = discord.ui.Button(
-            label="Cancel",
-            style=discord.ButtonStyle.danger,
+        self.add_item(
+            discord.ui.Button(
+                label="Cancel",
+                style=discord.ButtonStyle.danger,
+                custom_id=f"anvil:route_cancel:{job_id}",
+            )
         )
-        cancel_btn.callback = self._on_cancel  # type: ignore[method-assign]
-        self.add_item(cancel_btn)
 
     def _is_authorized(self, interaction: discord.Interaction) -> bool:
         return OWNER_USER_ID is None or interaction.user.id == OWNER_USER_ID
-
-    def _disable_all(self) -> None:
-        for child in self.children:
-            child.disabled = True  # type: ignore[attr-defined]
 
     async def handle_pick_existing(
         self, interaction: discord.Interaction, project_name: str
@@ -806,13 +837,13 @@ class ProjectRouteView(discord.ui.View):
                 ephemeral=True,
             )
             return
-        self._disable_all()
+        disabled_view = _disable_view_for_interaction(interaction, self)
         await interaction.response.edit_message(
             content=(
                 f"Assigned to existing project `{chosen_dir.name}` by {interaction.user.mention}. "
                 f"Queued Job **#{updated.id}** (`{updated.pipeline}` at `{updated.stage}`)."
             ),
-            view=self,
+            view=disabled_view,
         )
 
     async def _on_create_new(self, interaction: discord.Interaction) -> None:
@@ -831,13 +862,13 @@ class ProjectRouteView(discord.ui.View):
                 ephemeral=True,
             )
             return
-        self._disable_all()
+        disabled_view = _disable_view_for_interaction(interaction, self)
         await interaction.response.edit_message(
             content=(
                 f"Created new project `{chosen_dir.name}` by {interaction.user.mention}. "
                 f"Queued Job **#{updated.id}** (`{updated.pipeline}` at `{updated.stage}`)."
             ),
-            view=self,
+            view=disabled_view,
         )
 
     async def _on_cancel(self, interaction: discord.Interaction) -> None:
@@ -855,10 +886,10 @@ class ProjectRouteView(discord.ui.View):
                 ephemeral=True,
             )
             return
-        self._disable_all()
+        disabled_view = _disable_view_for_interaction(interaction, self)
         await interaction.response.edit_message(
             content=f"Cancelled Job **#{cancelled.id}** by {interaction.user.mention}.",
-            view=self,
+            view=disabled_view,
         )
         await self.bot.sync_progress(cancelled, note="Cancelled during project selection.")
 
@@ -901,6 +932,85 @@ class AnvilBot(discord.Client):
         if PROPOSAL_SCAN_MINUTES > 0:
             self.scan_for_proposals.change_interval(minutes=PROPOSAL_SCAN_MINUTES)
             self.scan_for_proposals.start()
+
+    async def on_interaction(self, interaction: discord.Interaction) -> None:
+        """Route persistent anvil:* component interactions even after bot restarts."""
+        if interaction.type != discord.InteractionType.component:
+            return
+        data = interaction.data
+        if not isinstance(data, dict):
+            return
+        custom_id = str(data.get("custom_id", ""))
+        if not custom_id.startswith("anvil:"):
+            return
+
+        parts = custom_id.split(":", 3)
+        if len(parts) < 3:
+            return
+        action = parts[1]
+        try:
+            target_id = int(parts[2])
+        except ValueError:
+            return
+
+        if action == "approve":
+            await ApprovalView(self, target_id)._on_approve(interaction)
+        elif action == "reject":
+            await ApprovalView(self, target_id)._on_reject(interaction)
+        elif action == "opt":
+            values = data.get("values") or []
+            if values:
+                await ApprovalView(self, target_id).handle_option_select(
+                    interaction, str(values[0])
+                )
+        elif action == "prop_approve":
+            await ProposalView(self, target_id)._on_approve(interaction)
+        elif action == "prop_reject":
+            await ProposalView(self, target_id)._on_reject(interaction)
+        elif action == "route_pick":
+            values = data.get("values") or []
+            if values:
+                await ProjectRouteView(self, target_id, [], "").handle_pick_existing(
+                    interaction, str(values[0])
+                )
+        elif action == "route_new":
+            slug = parts[3] if len(parts) > 3 else ""
+            await ProjectRouteView(self, target_id, [], slug)._on_create_new(interaction)
+        elif action == "route_cancel":
+            await ProjectRouteView(self, target_id, [], "")._on_cancel(interaction)
+        elif action == "git_commit":
+            job = self.db.get(target_id)
+            if job:
+                await GitCommitView(self, job)._on_commit(interaction)
+            else:
+                await interaction.response.send_message(
+                    f"Job #{target_id} not found.", ephemeral=True
+                )
+        elif action == "git_commit_skip":
+            job = self.db.get(target_id)
+            if job:
+                await GitCommitView(self, job)._on_skip(interaction)
+            else:
+                await interaction.response.send_message(
+                    f"Job #{target_id} not found.", ephemeral=True
+                )
+        elif action == "git_push":
+            remote = parts[3] if len(parts) > 3 else "origin"
+            job = self.db.get(target_id)
+            if job:
+                await GitPushView(self, job, remote)._on_push(interaction)
+            else:
+                await interaction.response.send_message(
+                    f"Job #{target_id} not found.", ephemeral=True
+                )
+        elif action == "git_push_skip":
+            job = self.db.get(target_id)
+            if job:
+                await GitPushView(self, job, "")._on_skip(interaction)
+            else:
+                await interaction.response.send_message(
+                    f"Job #{target_id} not found.", ephemeral=True
+                )
 
     async def on_ready(self) -> None:
         print(f"Anvil connected as {self.user}")

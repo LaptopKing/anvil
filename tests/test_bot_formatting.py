@@ -440,5 +440,55 @@ class TestProjectRouteView(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(u2.status, "rejected")
 
 
+class TestPersistentInteractions(unittest.IsolatedAsyncioTestCase):
+    async def test_on_interaction_routes_approve_and_options_after_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = QueueDB(root / "queue.db")
+            j1 = db.enqueue("Fix bug", "/tmp/notex", pipeline="feature", stage="build")
+            c1 = db.claim_next_queued()
+            assert c1 is not None
+            db.mark_awaiting_approval(c1.id, "All tests pass")
+
+            j2 = db.enqueue("Pick style", "/tmp/notex", pipeline="feature", stage="build")
+            c2 = db.claim_next_queued()
+            assert c2 is not None
+            db.mark_awaiting_approval(c2.id, "1. Minimal\n2. Editorial")
+
+            bot = MagicMock(spec=AnvilBot)
+            bot.db = db
+            bot.sync_progress = AsyncMock()
+            bot.offer_git_commit = AsyncMock()
+            bot.get_channel = MagicMock(return_value=None)
+
+            def _make_interaction(custom_id: str, values: list[str] | None = None) -> MagicMock:
+                inter = MagicMock()
+                inter.type = discord.InteractionType.component
+                inter.data = {"custom_id": custom_id}
+                if values is not None:
+                    inter.data["values"] = values
+                inter.message = None
+                inter.user = MagicMock(id=bot_mod.OWNER_USER_ID or 1, mention="<@1>")
+                inter.user.name = "owner"
+                inter.response = MagicMock()
+                inter.response.edit_message = AsyncMock()
+                inter.response.send_message = AsyncMock()
+                return inter
+
+            with patch.object(bot_mod, "OWNER_USER_ID", None):
+                await AnvilBot.on_interaction(bot, _make_interaction(f"anvil:approve:{c1.id}"))
+                await AnvilBot.on_interaction(
+                    bot, _make_interaction(f"anvil:opt:{c2.id}", values=["2. Editorial"])
+                )
+
+            u1 = db.get(c1.id)
+            u2 = db.get(c2.id)
+            assert u1 is not None and u2 is not None
+            self.assertEqual(u1.stage, "iterate")
+            self.assertEqual(u1.status, "queued")
+            self.assertEqual(u2.status, "queued")
+            self.assertIn("Selected option: 2. Editorial", u2.idea)
+
+
 if __name__ == "__main__":
     unittest.main()
