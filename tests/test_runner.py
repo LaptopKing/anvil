@@ -197,6 +197,13 @@ class TestRunner(unittest.TestCase):
             self.assertFalse(res.is_new_project)
             self.assertEqual(res.error, "")
 
+    def test_is_timeout_error_detects_deadline_and_print_timeout(self) -> None:
+        from runner import is_timeout_error
+
+        self.assertTrue(is_timeout_error('AGY_ERROR: {"status":"DEADLINE_EXCEEDED","reason":"print_timeout"}'))
+        self.assertTrue(is_timeout_error("error: print timeout after 15m0s"))
+        self.assertFalse(is_timeout_error("All 12 tests passed"))
+
 
 if __name__ == "__main__":
     unittest.main()

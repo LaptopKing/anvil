@@ -25,6 +25,7 @@ from runner import (
     git_commit_all,
     git_push_current_branch,
     is_quota_error,
+    is_timeout_error,
     resolve_projects_root,
     run_stage,
     scan_project_for_proposal,
@@ -59,6 +60,7 @@ PROPOSAL_GROWTH_COOLDOWN_HOURS = max(
 PROPOSAL_MAX_PER_SCAN = max(1, int(os.environ.get("PROPOSAL_MAX_PER_SCAN", "3") or "3"))
 QUOTA_BACKOFF_MINUTES = max(15, int(os.environ.get("QUOTA_BACKOFF_MINUTES", "300") or "300"))
 MAX_CONCURRENT_JOBS = max(1, int(os.environ.get("MAX_CONCURRENT_JOBS", "3") or "3"))
+MAX_SELF_HEAL_ATTEMPTS = max(0, int(os.environ.get("MAX_SELF_HEAL_ATTEMPTS", "2") or "2"))
 SILENT_THREAD_UPDATES = (
     os.environ.get("SILENT_THREAD_UPDATES", "true").strip().lower()
     in ("1", "true", "yes", "on")
@@ -1512,9 +1514,33 @@ class AnvilBot(discord.Client):
                     except discord.HTTPException:
                         pass
 
-            ok, output, conv_id = await run_stage(job, on_progress=_on_progress)
-            if conv_id and conv_id != (job.conversation_id or ""):
-                self.db.set_conversation_id(job.id, conv_id)
+            attempt = 0
+            recovery_note = ""
+            while True:
+                ok, output, conv_id = await run_stage(
+                    job,
+                    on_progress=_on_progress,
+                    recovery_note=recovery_note,
+                )
+                if conv_id and conv_id != (job.conversation_id or ""):
+                    self.db.set_conversation_id(job.id, conv_id)
+                    job = self.db.get(job.id) or job
+                if ok or is_quota_error(output) or attempt >= MAX_SELF_HEAL_ATTEMPTS:
+                    break
+                attempt += 1
+                recovery_note = output[-1500:]
+                kind = "timeout" if is_timeout_error(output) else "failure"
+                heal_msg = (
+                    f"**[SELF-HEAL {attempt}/{MAX_SELF_HEAL_ATTEMPTS}]** Job **#{job.id}** "
+                    f"(`{job.stage}`) hit a {kind} — diagnosing and retrying automatically..."
+                )
+                await self.sync_progress(
+                    job, note=f"Self-healing ({attempt}/{MAX_SELF_HEAL_ATTEMPTS})..."
+                )
+                if isinstance(work_log, discord.abc.Messageable):
+                    await work_log.send(heal_msg)
+                if isinstance(thread, discord.abc.Messageable):
+                    await thread.send(heal_msg, silent=SILENT_THREAD_UPDATES)
 
             thread = self.get_channel(job.thread_id) if job.thread_id else None
 

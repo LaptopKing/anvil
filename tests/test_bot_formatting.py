@@ -539,5 +539,62 @@ class TestConcurrentQueueDispatch(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(sorted(started), [j1.id, j2.id, j3.id, j4.id])
 
 
+class TestSelfHealingRunner(unittest.IsolatedAsyncioTestCase):
+    async def test_self_heals_on_timeout_and_skips_retry_on_quota(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj = root / "quadrel"
+            proj.mkdir()
+            db = QueueDB(root / "queue.db")
+
+            j1 = db.enqueue("Render compare video", str(proj), pipeline="feature", stage="iterate")
+            c1 = db.claim_next_queued()
+            assert c1 is not None
+
+            bot = MagicMock(spec=AnvilBot)
+            bot.db = db
+            bot.sync_progress = AsyncMock()
+            bot.get_channel = MagicMock(return_value=None)
+            bot._active_tasks = {}
+            bot._active_work_dirs = {}
+            bot._schedule_dispatch = MagicMock()
+
+            calls: list[str] = []
+
+            async def fake_run_stage(job: Job, on_progress=None, recovery_note: str = ""):
+                calls.append(recovery_note)
+                if len(calls) == 1:
+                    return False, 'AGY_ERROR: {"reason":"print_timeout"}', "conv-1"
+                return True, "Fixed ffmpeg command and rendered video.", "conv-1"
+
+            with patch.object(bot_mod, "run_stage", side_effect=fake_run_stage):
+                await AnvilBot._run_claimed_job(bot, c1)
+
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[0], "")
+            self.assertIn("print_timeout", calls[1])
+            healed = db.get(c1.id)
+            assert healed is not None
+            self.assertEqual(healed.status, "awaiting_approval")
+
+            j2 = db.enqueue("Quota test", str(proj), pipeline="feature", stage="iterate")
+            c2 = db.claim_next_queued()
+            assert c2 is not None
+            quota_calls = 0
+
+            async def fake_quota_stage(job: Job, on_progress=None, recovery_note: str = ""):
+                nonlocal quota_calls
+                quota_calls += 1
+                return False, "429 RESOURCE_EXHAUSTED", ""
+
+            bot._queue_paused = False
+            bot._activate_quota_backoff = MagicMock()
+            with patch.object(bot_mod, "run_stage", side_effect=fake_quota_stage):
+                await AnvilBot._run_claimed_job(bot, c2)
+
+            self.assertEqual(quota_calls, 1)
+            self.assertTrue(bot._queue_paused)
+
+
 if __name__ == "__main__":
     unittest.main()
