@@ -158,6 +158,35 @@ class TestQueueDB(unittest.TestCase):
         assert approved_ui is not None
         self.assertIn("/tmp/getmynews/.anvil-proposals/nav.png", approved_ui[1].idea)
 
+    def test_awaiting_project_is_not_claimed_until_assigned(self) -> None:
+        pending = self.db.enqueue(
+            idea="Fix dark mode contrast",
+            work_dir="",
+            pipeline="feature",
+            status="awaiting_project",
+        )
+        self.assertEqual(pending.status, "awaiting_project")
+        self.assertIsNone(self.db.claim_next_queued())
+
+        assigned = self.db.assign_project(pending.id, "/tmp/notex")
+        assert assigned is not None
+        self.assertEqual(assigned.status, "queued")
+        self.assertEqual(assigned.work_dir, "/tmp/notex")
+
+        claimed = self.db.claim_next_queued()
+        assert claimed is not None
+        self.assertEqual(claimed.id, pending.id)
+
+        pending2 = self.db.enqueue(
+            idea="Discard this",
+            work_dir="",
+            pipeline="feature",
+            status="awaiting_project",
+        )
+        cancelled = self.db.cancel_awaiting_project(pending2.id)
+        assert cancelled is not None
+        self.assertEqual(cancelled.status, "rejected")
+
 
 if __name__ == "__main__":
     unittest.main()

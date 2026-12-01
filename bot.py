@@ -6,6 +6,7 @@ import asyncio
 import io
 import os
 import re
+import shutil
 import signal
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -16,8 +17,9 @@ from discord.ext import tasks
 from dotenv import load_dotenv
 
 from db import PIPELINES, STAGES, Job, QueueDB
-from router import detect_idea_route
+from router import detect_idea_route, list_project_summaries, slugify_project_name
 from runner import (
+    classify_idea_project,
     compute_project_fingerprint,
     get_git_change_report,
     git_commit_all,
@@ -233,8 +235,7 @@ def is_image_attachment(att: discord.Attachment) -> bool:
 
 
 def _slugify(text: str) -> str:
-    words = re.findall(r"[a-z0-9]+", text.lower())
-    return "-".join(words[:5]) or "idea"
+    return slugify_project_name(text)
 
 
 def _clip_inline(text: str, limit: int = 200) -> str:
@@ -267,9 +268,10 @@ def format_progress_embed(
     bar = "■" * filled + "□" * (len(stages) - filled)
 
     status_label = job.status.replace("_", " ").upper()
+    dir_label = job.work_dir or "(awaiting project selection)"
     lines: list[str] = [
         f"**Task:** {_clip_inline(job.idea, 240)}",
-        f"**Mode:** `{job.pipeline}` · **Dir:** `{job.work_dir}`",
+        f"**Mode:** `{job.pipeline}` · **Dir:** `{dir_label}`",
         f"**Progress:** `[{bar}]` {filled}/{len(stages)} · `{job.stage}` · **[{status_label}]**",
     ]
     if elapsed_s is not None:
@@ -296,6 +298,7 @@ def format_progress_embed(
     color_map = {
         "done": discord.Color.green(),
         "running": discord.Color.gold(),
+        "awaiting_project": discord.Color.blue(),
         "awaiting_approval": discord.Color.orange(),
         "failed": discord.Color.red(),
         "rejected": discord.Color.red(),
@@ -701,6 +704,143 @@ class ProposalView(discord.ui.View):
         )
 
 
+class _ProjectSelect(discord.ui.Select):
+    def __init__(self, parent_view: ProjectRouteView, project_names: list[str]) -> None:
+        self.parent_view = parent_view
+        options = [
+            discord.SelectOption(label=name[:100], value=name[:100])
+            for name in project_names[:25]
+        ]
+        super().__init__(
+            placeholder="Pick an existing project...",
+            min_values=1,
+            max_values=1,
+            options=options,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await self.parent_view.handle_pick_existing(interaction, self.values[0])
+
+
+class ProjectRouteView(discord.ui.View):
+    """Interactive project picker / new-project confirmation in an #ideas thread."""
+
+    def __init__(
+        self,
+        bot: AnvilBot,
+        job_id: int,
+        project_names: list[str],
+        suggested_slug: str,
+    ) -> None:
+        super().__init__(timeout=None)
+        self.bot = bot
+        self.job_id = job_id
+        self.suggested_slug = slugify_project_name(suggested_slug)
+        if project_names:
+            self.add_item(_ProjectSelect(self, project_names))
+
+        create_btn = discord.ui.Button(
+            label=f"Create new: {self.suggested_slug[:50]}",
+            style=discord.ButtonStyle.primary,
+        )
+        create_btn.callback = self._on_create_new  # type: ignore[method-assign]
+        self.add_item(create_btn)
+
+        cancel_btn = discord.ui.Button(
+            label="Cancel",
+            style=discord.ButtonStyle.danger,
+        )
+        cancel_btn.callback = self._on_cancel  # type: ignore[method-assign]
+        self.add_item(cancel_btn)
+
+    def _is_authorized(self, interaction: discord.Interaction) -> bool:
+        return OWNER_USER_ID is None or interaction.user.id == OWNER_USER_ID
+
+    def _disable_all(self) -> None:
+        for child in self.children:
+            child.disabled = True  # type: ignore[attr-defined]
+
+    async def handle_pick_existing(
+        self, interaction: discord.Interaction, project_name: str
+    ) -> None:
+        if not self._is_authorized(interaction):
+            await interaction.response.send_message(
+                "Only the owner can choose a project.", ephemeral=True
+            )
+            return
+        chosen_dir = PROJECTS_ROOT / project_name
+        if not chosen_dir.is_dir():
+            await interaction.response.send_message(
+                f"Project `{project_name}` no longer exists in `{PROJECTS_ROOT}`.",
+                ephemeral=True,
+            )
+            return
+        updated = await self.bot._finalize_project_assignment(
+            self.job_id, chosen_dir, is_new=False
+        )
+        if not updated:
+            await interaction.response.send_message(
+                f"Job #{self.job_id} is no longer awaiting project selection.",
+                ephemeral=True,
+            )
+            return
+        self._disable_all()
+        await interaction.response.edit_message(
+            content=(
+                f"Assigned to existing project `{chosen_dir.name}` by {interaction.user.mention}. "
+                f"Queued Job **#{updated.id}** (`{updated.pipeline}` at `{updated.stage}`)."
+            ),
+            view=self,
+        )
+
+    async def _on_create_new(self, interaction: discord.Interaction) -> None:
+        if not self._is_authorized(interaction):
+            await interaction.response.send_message(
+                "Only the owner can create a project.", ephemeral=True
+            )
+            return
+        chosen_dir = PROJECTS_ROOT / self.suggested_slug
+        updated = await self.bot._finalize_project_assignment(
+            self.job_id, chosen_dir, is_new=True
+        )
+        if not updated:
+            await interaction.response.send_message(
+                f"Job #{self.job_id} is no longer awaiting project selection.",
+                ephemeral=True,
+            )
+            return
+        self._disable_all()
+        await interaction.response.edit_message(
+            content=(
+                f"Created new project `{chosen_dir.name}` by {interaction.user.mention}. "
+                f"Queued Job **#{updated.id}** (`{updated.pipeline}` at `{updated.stage}`)."
+            ),
+            view=self,
+        )
+
+    async def _on_cancel(self, interaction: discord.Interaction) -> None:
+        if not self._is_authorized(interaction):
+            await interaction.response.send_message(
+                "Only the owner can cancel this job.", ephemeral=True
+            )
+            return
+        cancelled = self.bot.db.cancel_awaiting_project(
+            self.job_id, reason=f"Cancelled by {interaction.user}"
+        )
+        if not cancelled:
+            await interaction.response.send_message(
+                f"Job #{self.job_id} is no longer awaiting project selection.",
+                ephemeral=True,
+            )
+            return
+        self._disable_all()
+        await interaction.response.edit_message(
+            content=f"Cancelled Job **#{cancelled.id}** by {interaction.user.mention}.",
+            view=self,
+        )
+        await self.bot.sync_progress(cancelled, note="Cancelled during project selection.")
+
+
 class AnvilBot(discord.Client):
     def __init__(self) -> None:
         intents = discord.Intents.default()
@@ -836,6 +976,7 @@ class AnvilBot(discord.Client):
                 await message.reply(
                     f"**Queue:** {'PAUSED' if self._queue_paused else 'active'} · "
                     f"queued={counts['queued']}, running={counts['running']}, "
+                    f"awaiting_project={counts['awaiting_project']}, "
                     f"awaiting_approval={counts['awaiting_approval']}, "
                     f"pending_proposals={counts['pending_proposals']}\n"
                     f"**Auto-scan:** {scan_note} · **Quota backoff:** {backoff_note}"
@@ -893,39 +1034,109 @@ class AnvilBot(discord.Client):
         pipeline = route.pipeline
         idea = route.task
         slug_source = idea or image_attachments[0].filename
-        work_dir = (
-            route.project_dir
-            if route.project_dir is not None
-            else PROJECTS_ROOT / _slugify(slug_source)
-        )
+        base_idea_text = idea or "Analyze the attached image(s) and propose next steps."
 
-        saved_paths = await self._save_attachments(message, work_dir, image_attachments)
-        full_idea = self._build_idea_with_attachments(
-            idea or "Analyze the attached image(s) and propose next steps.",
-            saved_paths,
-        )
+        chosen_dir: Path | None = route.project_dir
+        route_reason = route.reason
+        needs_confirmation = route.needs_confirmation
+        suggested_slug = route.suggested_slug or _slugify(slug_source)
+        ordered_candidates: list[str] = list(route.candidates)
 
+        if chosen_dir is None or needs_confirmation:
+            summaries = list_project_summaries(PROJECTS_ROOT)
+            async with message.channel.typing():
+                check = await classify_idea_project(
+                    base_idea_text,
+                    PROJECTS_ROOT,
+                    summaries,
+                )
+            if (
+                not check.error
+                and not check.is_new_project
+                and check.confidence == "high"
+                and check.project
+                and (PROJECTS_ROOT / check.project).is_dir()
+            ):
+                chosen_dir = PROJECTS_ROOT / check.project
+                needs_confirmation = False
+                route_reason = f"route check matched `{check.project}` ({check.reason})"
+            else:
+                needs_confirmation = True
+                if check.suggested_name:
+                    suggested_slug = slugify_project_name(check.suggested_name)
+                if check.reason:
+                    route_reason = check.reason
+                elif check.error:
+                    route_reason = f"{route.reason} (route check unavailable: {_clip_inline(check.error, 80)})"
+                preferred: list[str] = []
+                if check.project and (PROJECTS_ROOT / check.project).is_dir():
+                    preferred.append(check.project)
+                if route.project_dir is not None and route.project_dir.name not in preferred:
+                    preferred.append(route.project_dir.name)
+                for name, _ in summaries:
+                    if name not in preferred:
+                        preferred.append(name)
+                for name in ordered_candidates:
+                    if name not in preferred:
+                        preferred.append(name)
+                ordered_candidates = preferred[:25]
+
+        if not needs_confirmation and chosen_dir is not None:
+            saved_paths = await self._save_attachments(message, chosen_dir, image_attachments)
+            full_idea = self._build_idea_with_attachments(base_idea_text, saved_paths)
+            job = self.db.enqueue(
+                idea=full_idea,
+                work_dir=str(chosen_dir),
+                pipeline=pipeline,
+                effort=route.effort,
+            )
+            img_note = f" with {len(saved_paths)} image(s)" if saved_paths else ""
+            effort_note = f", effort=`{route.effort}`" if route.effort else ""
+            queued_msg = (
+                f"Queued job **#{job.id}** (`{job.pipeline}`, {route_reason}{effort_note}){img_note} "
+                f"at stage `{job.stage}` (`{chosen_dir}`). Reply in this thread anytime to steer or follow up."
+            )
+            try:
+                thread = await message.create_thread(
+                    name=f"Job #{job.id} — {_clip_inline(idea or slug_source, 60)}"
+                )
+                self.db.set_thread_id(job.id, thread.id)
+                await thread.send(queued_msg, silent=SILENT_THREAD_UPDATES)
+            except discord.HTTPException:
+                await message.reply(queued_msg)
+            await self.sync_progress(job)
+            return
+
+        staging_dir = PROJECTS_ROOT / ".anvil-inbox" / str(message.id)
+        saved_paths = await self._save_attachments(message, staging_dir, image_attachments)
+        full_idea = self._build_idea_with_attachments(base_idea_text, saved_paths)
         job = self.db.enqueue(
             idea=full_idea,
-            work_dir=str(work_dir),
+            work_dir="",
             pipeline=pipeline,
             effort=route.effort,
+            status="awaiting_project",
         )
-        img_note = f" with {len(saved_paths)} image(s)" if saved_paths else ""
-        effort_note = f", effort=`{route.effort}`" if route.effort else ""
-        queued_msg = (
-            f"Queued job **#{job.id}** (`{job.pipeline}`, {route.reason}{effort_note}){img_note} "
-            f"at stage `{job.stage}` (`{work_dir}`). Reply in this thread anytime to steer or follow up."
+        view = ProjectRouteView(
+            self,
+            job.id,
+            ordered_candidates,
+            suggested_slug=suggested_slug,
+        )
+        prompt_msg = (
+            f"Needs project selection for Job **#{job.id}** (`{job.pipeline}`): {route_reason}.\n"
+            f"Pick an existing project below, click **Create new: `{suggested_slug}`**, "
+            "or reply in this thread with a project name, `!new <name>`, or `!cancel`."
         )
         try:
             thread = await message.create_thread(
                 name=f"Job #{job.id} — {_clip_inline(idea or slug_source, 60)}"
             )
             self.db.set_thread_id(job.id, thread.id)
-            await thread.send(queued_msg, silent=SILENT_THREAD_UPDATES)
+            await thread.send(prompt_msg, view=view, silent=SILENT_THREAD_UPDATES)
         except discord.HTTPException:
-            await message.reply(queued_msg)
-        await self.sync_progress(job)
+            await message.reply(prompt_msg, view=view)
+        await self.sync_progress(job, note="Awaiting project selection...")
 
     async def _save_attachments(
         self,
@@ -951,11 +1162,94 @@ class AnvilBot(discord.Client):
         refs = "\n".join(f"- {p}" for p in saved_paths)
         return f"{text}\n\nAttached images (inspect these files):\n{refs}"
 
+    @staticmethod
+    def _resolve_existing_project_dir(name: str) -> Path | None:
+        cleaned = name.strip()
+        if not cleaned or "/" in cleaned or "\\" in cleaned or not PROJECTS_ROOT.is_dir():
+            return None
+        direct = PROJECTS_ROOT / cleaned
+        if direct.is_dir():
+            return direct
+        lowered = cleaned.lower()
+        for child in PROJECTS_ROOT.iterdir():
+            if child.is_dir() and not child.name.startswith(".") and child.name.lower() == lowered:
+                return child
+        return None
+
+    async def _finalize_project_assignment(
+        self,
+        job_id: int,
+        chosen_dir: Path,
+        is_new: bool = False,
+    ) -> Job | None:
+        job = self.db.get(job_id)
+        if not job or job.status != "awaiting_project":
+            return None
+        if is_new:
+            chosen_dir.mkdir(parents=True, exist_ok=True)
+        updated_idea = job.idea
+        inbox_marker = str(PROJECTS_ROOT / ".anvil-inbox")
+        if inbox_marker in updated_idea:
+            dest_att_dir = chosen_dir / ".anvil-attachments"
+            dest_att_dir.mkdir(parents=True, exist_ok=True)
+            new_lines: list[str] = []
+            for line in updated_idea.splitlines():
+                if line.startswith("- ") and inbox_marker in line:
+                    src = Path(line[2:].strip())
+                    if src.is_file():
+                        dest = dest_att_dir / src.name
+                        shutil.move(str(src), str(dest))
+                        new_lines.append(f"- {dest}")
+                        continue
+                new_lines.append(line)
+            updated_idea = "\n".join(new_lines)
+        updated = self.db.assign_project(job_id, str(chosen_dir), idea=updated_idea)
+        if updated:
+            await self.sync_progress(updated, note=f"Assigned to {chosen_dir.name}, queued...")
+        return updated
+
     async def _handle_thread_followup(self, message: discord.Message, job: Job) -> None:
         raw = message.content.strip()
         image_attachments = [att for att in message.attachments if is_image_attachment(att)]
         if not raw and not image_attachments:
             return
+        if job.status == "awaiting_project":
+            lowered = raw.lower()
+            if lowered in ("!cancel", "cancel"):
+                cancelled = self.db.cancel_awaiting_project(
+                    job.id, reason=f"Cancelled by {message.author}"
+                )
+                if cancelled:
+                    await self.sync_progress(cancelled, note="Cancelled during project selection.")
+                    await message.reply(f"Cancelled Job **#{job.id}**.")
+                return
+            if lowered == "!new" or lowered.startswith("!new "):
+                name_part = raw[4:].strip()
+                slug = _slugify(name_part or job.idea)
+                updated = await self._finalize_project_assignment(
+                    job.id, PROJECTS_ROOT / slug, is_new=True
+                )
+                if updated:
+                    await message.reply(
+                        f"Created new project `{slug}` and queued Job **#{updated.id}** (`{updated.pipeline}` at `{updated.stage}`)."
+                    )
+                return
+            existing = self._resolve_existing_project_dir(raw)
+            if existing is not None:
+                updated = await self._finalize_project_assignment(
+                    job.id, existing, is_new=False
+                )
+                if updated:
+                    await message.reply(
+                        f"Assigned to `{existing.name}` and queued Job **#{updated.id}** (`{updated.pipeline}` at `{updated.stage}`)."
+                    )
+                return
+            await message.reply(
+                f"Project `{raw}` not found in `{PROJECTS_ROOT}`. "
+                f"Pick an existing project from the menu above, or reply `!new {_slugify(raw)}` to create a new project."
+            )
+            return
+
         saved_paths = await self._save_attachments(
             message, Path(job.work_dir), image_attachments
         )

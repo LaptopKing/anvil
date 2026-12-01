@@ -183,9 +183,12 @@ class QueueDB:
         stage: str | None = None,
         pipeline: str = "feature",
         effort: str = "",
+        status: str = "queued",
     ) -> Job:
         if pipeline not in PIPELINES:
             raise ValueError(f"Unknown pipeline: {pipeline}")
+        if status not in ("queued", "awaiting_project"):
+            raise ValueError(f"Invalid initial job status: {status}")
         stages = PIPELINES[pipeline]
         chosen_stage = stage if stage is not None else stages[0]
         if chosen_stage not in stages:
@@ -195,9 +198,9 @@ class QueueDB:
             cur = conn.execute(
                 """
                 INSERT INTO jobs (idea, stage, status, work_dir, last_output, created_at, updated_at, pipeline, effort)
-                VALUES (?, ?, 'queued', ?, '', ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, '', ?, ?, ?, ?)
                 """,
-                (idea.strip(), chosen_stage, work_dir, now, now, pipeline, effort.strip()),
+                (idea.strip(), chosen_stage, status, work_dir, now, now, pipeline, effort.strip()),
             )
             job_id = int(cur.lastrowid)
             row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
@@ -266,6 +269,43 @@ class QueueDB:
                 WHERE id = ?
                 """,
                 (followup.strip(), _now(), job_id),
+            )
+        return self.get(job_id)
+
+    def assign_project(
+        self, job_id: int, work_dir: str, idea: str | None = None
+    ) -> Job | None:
+        """Assign a target project directory to an awaiting_project job and queue it."""
+        job = self.get(job_id)
+        if not job or job.status != "awaiting_project":
+            return None
+        new_idea = idea.strip() if idea is not None else job.idea
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE jobs
+                SET work_dir = ?, idea = ?, status = 'queued', updated_at = ?
+                WHERE id = ?
+                """,
+                (work_dir, new_idea, _now(), job_id),
+            )
+        return self.get(job_id)
+
+    def cancel_awaiting_project(
+        self, job_id: int, reason: str = "Cancelled by user."
+    ) -> Job | None:
+        """Cancel a job that is waiting for project selection."""
+        job = self.get(job_id)
+        if not job or job.status != "awaiting_project":
+            return None
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE jobs
+                SET status = 'rejected', last_output = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (reason, _now(), job_id),
             )
         return self.get(job_id)
 
@@ -474,6 +514,7 @@ class QueueDB:
         counts: dict[str, int] = {
             "queued": 0,
             "running": 0,
+            "awaiting_project": 0,
             "awaiting_approval": 0,
             "done": 0,
             "failed": 0,

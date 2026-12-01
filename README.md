@@ -18,11 +18,12 @@ A Discord bot and SQLite work queue for CLI coding agents (`agy`, `claude`, `cod
 
 ## Auto-Detection & Two Modes in `#ideas`
 
-When you post in `#ideas`, Anvil reads project specs (`AGENTS.md`, `CLAUDE.md`, `README.md`, `DEMAND.md`, `pyproject.toml`, `package.json`) in `PROJECTS_ROOT` and queries `cephalo` (if installed) to route your message automatically:
+When you post in `#ideas`, Anvil reads project specs (`AGENTS.md`, `CLAUDE.md`, `README.md`, `DEMAND.md`, `pyproject.toml`, `package.json`) in `PROJECTS_ROOT`, queries `cephalo` (if installed), and runs a lightweight `agy` route check when needed so fixes and features land in the right existing project instead of spawning unwanted new folders:
 
-- **Default (`feature` mode):** Runs `build` → `iterate`. If your message matches an existing project's specs or memory, it runs directly inside that project folder.
+- **Default (`feature` mode):** Runs `build` → `iterate` in the matched project folder.
+- **Ambiguous or new ideas:** If the route check isn't confident or thinks an idea is a brand-new project, Anvil pauses in the `#ideas` thread and lets you pick an existing project from a dropdown, click **Create new**, or reply with a project name, `!new <name>`, or `!cancel`.
 - **Paid product (`product` mode):** Triggers automatically on monetization/validation phrasing (or when prefixed with `!product ` or `$ `), running `demand` → `build` → `content` → `iterate`.
-- **Manual overrides:** Prefix with `<folder>: <task>` to force an existing folder, `!product ` / `$ ` for `product` mode, or `!fast ` / `!deep ` to control reasoning effort.
+- **Manual overrides:** Prefix with `<folder>: <task>` to force an existing folder, `!new <name>: <task>` to explicitly create a new project folder, `!product ` / `$ ` for `product` mode, or `!fast ` / `!deep ` to control reasoning effort.
 - **Thread follow-ups:** Each `#ideas` message opens a Discord thread tied to its `agy` conversation (`--conversation`), so replying in the thread resumes the session.
 
 ## Stages

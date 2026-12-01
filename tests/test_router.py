@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from router import detect_idea_route
+from router import detect_idea_route, list_project_summaries
 
 
 class TestIdeaRouter(unittest.TestCase):
@@ -64,6 +64,38 @@ class TestIdeaRouter(unittest.TestCase):
 
             r5 = detect_idea_route("!fast Quick typo fix", root, use_cephalo=False)
             self.assertEqual(r5.effort, "low")
+            self.assertTrue(r5.needs_confirmation)
+
+    def test_explicit_new_and_missing_project_prefix(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "notex").mkdir()
+            (root / "notex" / "README.md").write_text("# Notex\nNotes app.\n", encoding="utf-8")
+
+            r_new = detect_idea_route("!new my-app: Build a new CLI", root, use_cephalo=False)
+            self.assertTrue(r_new.explicit_new)
+            self.assertFalse(r_new.needs_confirmation)
+            self.assertEqual(r_new.project_dir, root / "my-app")
+            self.assertEqual(r_new.task, "Build a new CLI")
+
+            r_new_prod = detect_idea_route(
+                "!new !product Invoice sync tool", root, use_cephalo=False
+            )
+            self.assertTrue(r_new_prod.explicit_new)
+            self.assertEqual(r_new_prod.pipeline, "product")
+            self.assertFalse(r_new_prod.needs_confirmation)
+            self.assertEqual(r_new_prod.project_dir, root / "invoice-sync-tool")
+
+            r_unknown = detect_idea_route("unknownproj: Fix login bug", root, use_cephalo=False)
+            self.assertIsNone(r_unknown.project_dir)
+            self.assertTrue(r_unknown.needs_confirmation)
+            self.assertEqual(r_unknown.suggested_slug, "unknownproj")
+            self.assertEqual(r_unknown.task, "Fix login bug")
+
+            summaries = list_project_summaries(root)
+            self.assertEqual(len(summaries), 1)
+            self.assertEqual(summaries[0][0], "notex")
+            self.assertIn("Notes app", summaries[0][1])
 
 
 if __name__ == "__main__":

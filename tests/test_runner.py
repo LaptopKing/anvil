@@ -160,6 +160,43 @@ class TestRunner(unittest.TestCase):
             self.assertEqual(remote, "")
             self.assertIsNone(get_git_change_report(repo))
 
+    def test_classify_idea_project_parses_route_json(self) -> None:
+        import asyncio
+        import json
+        from unittest.mock import AsyncMock, patch
+        from runner import classify_idea_project
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "notex").mkdir()
+            payload = json.dumps(
+                {
+                    "project": "notex",
+                    "confidence": "high",
+                    "is_new_project": False,
+                    "suggested_name": "notex",
+                    "reason": "Mentions markdown note editor",
+                }
+            ).encode("utf-8")
+
+            mock_proc = AsyncMock()
+            mock_proc.returncode = 0
+            mock_proc.communicate = AsyncMock(return_value=(payload, b""))
+
+            with patch("runner.asyncio.create_subprocess_exec", return_value=mock_proc):
+                res = asyncio.run(
+                    classify_idea_project(
+                        "Fix markdown preview scroll sync",
+                        root,
+                        [("notex", "Markdown note app")],
+                    )
+                )
+
+            self.assertEqual(res.project, "notex")
+            self.assertEqual(res.confidence, "high")
+            self.assertFalse(res.is_new_project)
+            self.assertEqual(res.error, "")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -43,6 +43,45 @@ class IdeaRoute:
     project_dir: Path | None
     reason: str
     effort: str = ""
+    explicit_new: bool = False
+    needs_confirmation: bool = False
+    suggested_slug: str = ""
+    candidates: tuple[str, ...] = ()
+
+
+def slugify_project_name(text: str, max_len: int = 40) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    return slug[:max_len].strip("-") or "anvil-idea"
+
+
+def list_project_summaries(projects_root: Path, limit: int = 25) -> list[tuple[str, str]]:
+    """Return [(project_name, short_summary), ...] for non-hidden dirs in projects_root."""
+    if not projects_root.is_dir():
+        return []
+    summaries: list[tuple[str, str]] = []
+    for child in sorted(projects_root.iterdir()):
+        if not child.is_dir() or child.name.startswith("."):
+            continue
+        snippet = ""
+        for filename in SPEC_FILES:
+            path = child / filename
+            if not path.is_file():
+                continue
+            try:
+                lines = [
+                    ln.strip()
+                    for ln in path.read_text(encoding="utf-8", errors="replace").splitlines()[:10]
+                    if ln.strip()
+                ]
+                if lines:
+                    snippet = " ".join(lines)[:200]
+                    break
+            except OSError:
+                continue
+        summaries.append((child.name, snippet or "(no spec file)"))
+        if len(summaries) >= limit:
+            break
+    return summaries
 
 
 def _tokenize(text: str) -> set[str]:
@@ -103,6 +142,7 @@ def detect_idea_route(
     """Infer pipeline ('feature' vs 'product'), effort, and existing project directory."""
     text = raw_text.strip()
     explicit_pipeline: str | None = None
+    explicit_new = False
     effort = ""
 
     while True:
@@ -119,8 +159,38 @@ def detect_idea_route(
         elif lowered.startswith("!deep "):
             effort = "high"
             text = text[len("!deep ") :].strip()
+        elif lowered.startswith("!new "):
+            explicit_new = True
+            text = text[len("!new ") :].strip()
         else:
             break
+
+    def _pick_pipeline(body: str) -> str:
+        if explicit_pipeline is not None:
+            return explicit_pipeline
+        if any(phrase in body.lower() for phrase in PRODUCT_INTENT_PHRASES):
+            return "product"
+        return "feature"
+
+    if explicit_new:
+        if ":" in text:
+            name_part, rest = text.split(":", 1)
+            candidate_name = name_part.strip()
+            task = rest.strip() or text
+            slug = slugify_project_name(candidate_name)
+        else:
+            task = text
+            slug = slugify_project_name(text)
+        return IdeaRoute(
+            pipeline=_pick_pipeline(task),
+            task=task,
+            project_dir=projects_root / slug,
+            reason=f"explicit `!new` project `{slug}`",
+            effort=effort,
+            explicit_new=True,
+            needs_confirmation=False,
+            suggested_slug=slug,
+        )
 
     if ":" in text:
         prefix, rest = text.split(":", 1)
@@ -128,23 +198,38 @@ def detect_idea_route(
         if candidate_name and "/" not in candidate_name and "\\" not in candidate_name:
             candidate = projects_root / candidate_name
             if candidate.is_dir():
-                pipeline = explicit_pipeline or "feature"
+                task = rest.strip() or text
                 return IdeaRoute(
-                    pipeline=pipeline,
-                    task=rest.strip() or text,
+                    pipeline=explicit_pipeline or "feature",
+                    task=task,
                     project_dir=candidate,
                     reason=f"explicit project prefix `{candidate_name}`",
                     effort=effort,
+                    suggested_slug=candidate_name,
+                )
+            if re.fullmatch(r"[a-zA-Z0-9._-]+", candidate_name):
+                task = rest.strip() or text
+                slug = slugify_project_name(candidate_name)
+                return IdeaRoute(
+                    pipeline=_pick_pipeline(task),
+                    task=task,
+                    project_dir=None,
+                    reason=f"project `{candidate_name}` does not exist in `{projects_root}`",
+                    effort=effort,
+                    needs_confirmation=True,
+                    suggested_slug=slug,
                 )
 
     matched_dir: Path | None = None
-    match_reason = "new project folder"
+    match_reason = "no clear existing project match"
+    needs_confirmation = True
+    ranked_names: list[str] = []
 
     if projects_root.is_dir():
         query_tokens = _tokenize(text)
         cephalo_boosts = _cephalo_project_hints(text, projects_root) if use_cephalo else {}
 
-        best_score = 0
+        scored: list[tuple[int, Path]] = []
         for child in sorted(projects_root.iterdir()):
             if not child.is_dir() or child.name.startswith("."):
                 continue
@@ -154,27 +239,25 @@ def detect_idea_route(
             name_hits = len(query_tokens & name_tokens)
             spec_hits = len(query_tokens & spec_tokens)
             score = name_hits * 4 + spec_hits + cephalo_boosts.get(child, 0)
+            scored.append((score, child))
 
-            if score > best_score:
-                best_score = score
-                matched_dir = child
+        scored.sort(key=lambda item: (-item[0], item[1].name))
+        ranked_names = [child.name for _, child in scored[:25]]
 
-        if best_score < 2:
-            matched_dir = None
-        elif matched_dir is not None:
+        best_score = scored[0][0] if scored else 0
+        second_score = scored[1][0] if len(scored) > 1 else 0
+        if best_score >= 2:
+            matched_dir = scored[0][1]
             match_reason = f"matched specs/memory for `{matched_dir.name}` (score={best_score})"
-
-    if explicit_pipeline is not None:
-        pipeline = explicit_pipeline
-    elif any(phrase in text.lower() for phrase in PRODUCT_INTENT_PHRASES):
-        pipeline = "product"
-    else:
-        pipeline = "feature"
+            needs_confirmation = best_score < 4 or (second_score > 0 and best_score - second_score < 2)
 
     return IdeaRoute(
-        pipeline=pipeline,
+        pipeline=_pick_pipeline(text),
         task=text,
         project_dir=matched_dir,
         reason=match_reason,
         effort=effort,
+        needs_confirmation=needs_confirmation,
+        suggested_slug=slugify_project_name(text),
+        candidates=tuple(ranked_names),
     )

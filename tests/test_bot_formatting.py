@@ -304,5 +304,98 @@ class TestProposalScanSafety(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Modified (1)", embed.description)
 
 
+class TestProjectRouteView(unittest.IsolatedAsyncioTestCase):
+    async def test_pick_existing_moves_staged_attachments_and_queues(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            existing = root / "notex"
+            existing.mkdir()
+            inbox = root / ".anvil-inbox" / "999"
+            inbox.mkdir(parents=True)
+            staged_img = inbox / "999-1-screen.png"
+            staged_img.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+            db = QueueDB(root / "queue.db")
+            job = db.enqueue(
+                idea=f"Fix sidebar\n\nAttached images (inspect these files):\n- {staged_img}",
+                work_dir="",
+                pipeline="feature",
+                status="awaiting_project",
+            )
+
+            bot = MagicMock()
+            bot.db = db
+            bot.sync_progress = AsyncMock()
+            bot._finalize_project_assignment = (
+                lambda jid, cdir, is_new=False: AnvilBot._finalize_project_assignment(
+                    bot, jid, cdir, is_new=is_new
+                )
+            )
+
+            view = bot_mod.ProjectRouteView(bot, job.id, ["notex"], suggested_slug="fix-sidebar")
+            interaction = MagicMock()
+            interaction.user = MagicMock()
+            interaction.user.id = 1
+            interaction.user.mention = "@owner"
+            interaction.response = MagicMock()
+            interaction.response.edit_message = AsyncMock()
+            interaction.response.send_message = AsyncMock()
+
+            with patch.object(bot_mod, "PROJECTS_ROOT", root), patch.object(
+                bot_mod, "OWNER_USER_ID", None
+            ):
+                await view.handle_pick_existing(interaction, "notex")
+
+            updated = db.get(job.id)
+            assert updated is not None
+            self.assertEqual(updated.status, "queued")
+            self.assertEqual(updated.work_dir, str(existing))
+            moved = existing / ".anvil-attachments" / "999-1-screen.png"
+            self.assertTrue(moved.is_file())
+            self.assertIn(str(moved), updated.idea)
+            self.assertNotIn(str(staged_img), updated.idea)
+            bot.sync_progress.assert_awaited_once()
+
+    async def test_create_new_and_cancel_buttons(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = QueueDB(root / "queue.db")
+            j1 = db.enqueue(idea="Brand new tool", work_dir="", status="awaiting_project")
+            j2 = db.enqueue(idea="Nevermind", work_dir="", status="awaiting_project")
+
+            bot = MagicMock()
+            bot.db = db
+            bot.sync_progress = AsyncMock()
+            bot._finalize_project_assignment = (
+                lambda jid, cdir, is_new=False: AnvilBot._finalize_project_assignment(
+                    bot, jid, cdir, is_new=is_new
+                )
+            )
+
+            interaction = MagicMock()
+            interaction.user = MagicMock()
+            interaction.user.id = 1
+            interaction.user.mention = "@owner"
+            interaction.response = MagicMock()
+            interaction.response.edit_message = AsyncMock()
+            interaction.response.send_message = AsyncMock()
+
+            view1 = bot_mod.ProjectRouteView(bot, j1.id, [], suggested_slug="brand-new-tool")
+            view2 = bot_mod.ProjectRouteView(bot, j2.id, [], suggested_slug="nevermind")
+
+            with patch.object(bot_mod, "PROJECTS_ROOT", root), patch.object(
+                bot_mod, "OWNER_USER_ID", None
+            ):
+                await view1._on_create_new(interaction)
+                await view2._on_cancel(interaction)
+
+            u1 = db.get(j1.id)
+            u2 = db.get(j2.id)
+            assert u1 is not None and u2 is not None
+            self.assertEqual(u1.status, "queued")
+            self.assertTrue((root / "brand-new-tool").is_dir())
+            self.assertEqual(u2.status, "rejected")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -120,6 +120,44 @@ PROPOSAL_SCHEMA = json.dumps(
 )
 
 
+ROUTE_SCHEMA = json.dumps(
+    {
+        "type": "object",
+        "properties": {
+            "project": {"type": ["string", "null"]},
+            "confidence": {
+                "type": "string",
+                "enum": ["high", "medium", "low"],
+            },
+            "is_new_project": {"type": "boolean"},
+            "suggested_name": {"type": "string"},
+            "reason": {"type": "string"},
+        },
+        "required": [
+            "project",
+            "confidence",
+            "is_new_project",
+            "suggested_name",
+            "reason",
+        ],
+        "additionalProperties": False,
+    }
+)
+
+
+@dataclass(frozen=True)
+class RouteCheckResult:
+    """Outcome of a lightweight read-only project routing check."""
+
+    project: str | None = None
+    confidence: str = "low"
+    is_new_project: bool = False
+    suggested_name: str = ""
+    reason: str = ""
+    error: str = ""
+    quota_exhausted: bool = False
+
+
 @dataclass(frozen=True)
 class HarnessSpec:
     """Command templates for a CLI agent harness."""
@@ -340,8 +378,10 @@ def git_push_current_branch(work_dir: Path, remote_name: str = "origin") -> tupl
     return ok_push, push_out or ("Pushed." if ok_push else "git push failed")
 
 
-def _extract_proposal_payload(raw_stdout: str) -> dict[str, object] | None:
-    """Parse direct or envelope-wrapped JSON returned by a proposal harness."""
+def _extract_json_payload(
+    raw_stdout: str, required_key: str
+) -> dict[str, object] | None:
+    """Parse direct or envelope-wrapped JSON containing `required_key`."""
     text = raw_stdout.strip()
     if not text:
         return None
@@ -361,19 +401,24 @@ def _extract_proposal_payload(raw_stdout: str) -> dict[str, object] | None:
     if not isinstance(parsed, dict):
         return None
 
-    if "has_proposal" in parsed:
+    if required_key in parsed:
         return parsed
 
     for key in ("structured_output", "output", "result"):
         nested = parsed.get(key)
-        if isinstance(nested, dict) and "has_proposal" in nested:
+        if isinstance(nested, dict) and required_key in nested:
             return nested
         if isinstance(nested, str):
-            nested_parsed = _extract_proposal_payload(nested)
+            nested_parsed = _extract_json_payload(nested, required_key)
             if nested_parsed is not None:
                 return nested_parsed
 
     return None
+
+
+def _extract_proposal_payload(raw_stdout: str) -> dict[str, object] | None:
+    """Parse direct or envelope-wrapped JSON returned by a proposal harness."""
+    return _extract_json_payload(raw_stdout, "has_proposal")
 
 
 def _append_agy_overrides(
@@ -450,14 +495,15 @@ def build_proposal_command(
     project_dir: Path,
     custom_cmd: str = "",
     deep: bool = False,
+    schema: str = PROPOSAL_SCHEMA,
 ) -> list[str] | None:
-    """Build the argv list for a read-only proposal scan, or None if unsupported."""
+    """Build the argv list for a read-only proposal or routing check, or None if unsupported."""
     name = harness.strip().lower() or "agy"
     if name == "custom":
         if not custom_cmd.strip():
             return None
         parts = tuple(shlex.split(custom_cmd))
-        return _format_args(parts, prompt=prompt, work_dir=str(project_dir), schema=PROPOSAL_SCHEMA)
+        return _format_args(parts, prompt=prompt, work_dir=str(project_dir), schema=schema)
 
     spec = HARNESSES.get(name)
     if not spec or not spec.proposal_args:
@@ -476,7 +522,7 @@ def build_proposal_command(
             "--output-format",
             "json",
             "--json-schema",
-            PROPOSAL_SCHEMA,
+            schema,
             "--add-dir",
             str(project_dir),
         ]
@@ -488,7 +534,7 @@ def build_proposal_command(
         spec.proposal_args,
         prompt=prompt,
         work_dir=str(project_dir),
-        schema=PROPOSAL_SCHEMA,
+        schema=schema,
         proposal_timeout=proposal_timeout,
     )
     if name == "agy":
@@ -819,3 +865,98 @@ async def scan_project_for_proposal(
     if not payload.get("has_proposal"):
         return ProposalScanResult()
     return ProposalScanResult(proposal=payload)
+
+
+async def classify_idea_project(
+    idea: str,
+    projects_root: Path,
+    candidates: list[tuple[str, str]],
+    timeout_s: float = 45.0,
+) -> RouteCheckResult:
+    """Run a fast read-only check to see if an idea belongs to an existing project or is new."""
+    if not projects_root.is_dir():
+        return RouteCheckResult(
+            project=None,
+            confidence="low",
+            is_new_project=True,
+            reason="Projects root does not exist yet.",
+        )
+
+    harness = os.environ.get("AGENT_HARNESS", "agy")
+    custom_cmd = os.environ.get("AGENT_PROPOSAL_CMD", "")
+    project_lines = "\n".join(f"- `{name}`: {summary}" for name, summary in candidates) or "(none)"
+    prompt = (
+        "You are routing a user's incoming idea/task to the right project folder.\n"
+        "Not every idea is a new project! Most ideas are bug fixes, features, or improvements "
+        "for an existing project.\n"
+        f"Existing projects in `{projects_root}`:\n"
+        f"{project_lines}\n\n"
+        f"Incoming idea/task:\n{idea}\n\n"
+        "Constraints: do NOT modify any files, do NOT invoke subagents, and only inspect files "
+        "if strictly needed. Decide whether this clearly belongs to ONE of the existing projects "
+        "above (`confidence: \"high\"`, `is_new_project: false`), is ambiguous/unclear "
+        "(`confidence: \"medium\"` or `\"low\"`), or is genuinely a brand-new standalone project "
+        "(`is_new_project: true`, `project: null`, with a short kebab-case `suggested_name`).\n"
+        "Return ONLY JSON matching the schema."
+    )
+    cmd = build_proposal_command(
+        harness,
+        prompt,
+        projects_root,
+        custom_cmd=custom_cmd,
+        deep=False,
+        schema=ROUTE_SCHEMA,
+    )
+    if not cmd:
+        return RouteCheckResult(error="Routing harness unavailable.")
+
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            cwd=str(projects_root),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
+    except asyncio.TimeoutError:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        return RouteCheckResult(error=f"Route check timed out after {int(timeout_s)}s.")
+    except OSError as exc:
+        return RouteCheckResult(error=str(exc))
+
+    out_text = stdout.decode("utf-8", errors="replace").strip()
+    err_text = stderr.decode("utf-8", errors="replace").strip()
+    combined = "\n".join(part for part in (out_text, err_text) if part)
+
+    if proc.returncode != 0:
+        return RouteCheckResult(
+            error=combined or f"{cmd[0]} exited with code {proc.returncode}",
+            quota_exhausted=is_quota_error(combined),
+        )
+
+    payload = _extract_json_payload(out_text, "confidence")
+    if payload is None:
+        return RouteCheckResult(
+            error="Route check output did not match expected JSON schema.",
+            quota_exhausted=is_quota_error(combined),
+        )
+
+    raw_project = payload.get("project")
+    project_name = str(raw_project).strip() if isinstance(raw_project, str) and raw_project.strip() else None
+    confidence = str(payload.get("confidence", "low")).strip().lower()
+    if confidence not in ("high", "medium", "low"):
+        confidence = "low"
+    is_new = bool(payload.get("is_new_project", False))
+    suggested_name = str(payload.get("suggested_name", "")).strip()
+    reason = str(payload.get("reason", "")).strip()
+
+    return RouteCheckResult(
+        project=project_name,
+        confidence=confidence,
+        is_new_project=is_new,
+        suggested_name=suggested_name,
+        reason=reason,
+    )
