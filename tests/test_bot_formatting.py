@@ -160,11 +160,15 @@ class TestApprovalViewOptions(unittest.IsolatedAsyncioTestCase):
                 options=[("1", "Option A"), ("2", "Option B")],
             )
             selects = [c for c in view.children if isinstance(c, discord.ui.Select)]
+            buttons = [c for c in view.children if isinstance(c, discord.ui.Button)]
             self.assertEqual(len(selects), 1)
-            self.assertEqual(len(selects[0].options), 2)
+            self.assertEqual(len(buttons), 0)
+            self.assertEqual(len(selects[0].options), 3)
+            self.assertEqual(selects[0].options[-1].value, bot_mod.REJECT_OPTION_VALUE)
 
             interaction = MagicMock()
             interaction.user = MagicMock(id=bot_mod.OWNER_USER_ID or 1, mention="<@1>")
+            interaction.user.name = "owner"
             interaction.response = MagicMock()
             interaction.response.edit_message = AsyncMock()
             interaction.response.send_message = AsyncMock()
@@ -178,6 +182,45 @@ class TestApprovalViewOptions(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(all(c.disabled for c in view.children))
             interaction.response.edit_message.assert_awaited_once()
             bot.sync_progress.assert_awaited_once()
+
+    async def test_reject_option_in_dropdown_and_buttons_when_no_options(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = QueueDB(Path(tmp) / "queue.db")
+            j1 = db.enqueue("Pick one", "/tmp/quadrel", pipeline="feature", stage="build")
+            c1 = db.claim_next_queued()
+            assert c1 is not None
+            db.mark_awaiting_approval(c1.id, "1. Option A\n2. Option B")
+
+            bot = MagicMock()
+            bot.db = db
+            bot.sync_progress = AsyncMock()
+
+            view_with_opts = bot_mod.ApprovalView(
+                bot,
+                c1.id,
+                options=[("1", "Option A"), ("2", "Option B")],
+            )
+            interaction = MagicMock()
+            interaction.user = MagicMock(id=bot_mod.OWNER_USER_ID or 1, mention="<@1>")
+            interaction.user.name = "owner"
+            interaction.response = MagicMock()
+            interaction.response.edit_message = AsyncMock()
+            interaction.response.send_message = AsyncMock()
+
+            await view_with_opts.handle_option_select(interaction, bot_mod.REJECT_OPTION_VALUE)
+            rejected = db.get(c1.id)
+            assert rejected is not None
+            self.assertEqual(rejected.status, "rejected")
+
+            plain_view = bot_mod.ApprovalView(bot, c1.id, options=None)
+            self.assertEqual(
+                [c.label for c in plain_view.children if isinstance(c, discord.ui.Button)],
+                ["Approve", "Reject"],
+            )
+            self.assertEqual(
+                [c for c in plain_view.children if isinstance(c, discord.ui.Select)],
+                [],
+            )
 
 
 class TestProposalScanSafety(unittest.IsolatedAsyncioTestCase):

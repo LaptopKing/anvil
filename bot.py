@@ -499,8 +499,11 @@ class GitCommitView(discord.ui.View):
         )
 
 
+REJECT_OPTION_VALUE = "__reject__"
+
+
 class _DecisionOptionSelect(discord.ui.Select):
-    """Dropdown in #approvals to pick one of the agent's listed options."""
+    """Dropdown in #approvals to pick one of the agent's listed options (or Reject)."""
 
     def __init__(self, parent_view: ApprovalView, options: list[tuple[str, str]]) -> None:
         select_options = [
@@ -508,10 +511,17 @@ class _DecisionOptionSelect(discord.ui.Select):
                 label=f"{num}. {label}"[:100],
                 value=f"{num}. {label}"[:100],
             )
-            for num, label in options[:25]
+            for num, label in options[:24]
         ]
+        select_options.append(
+            discord.SelectOption(
+                label="Reject (stop job)",
+                value=REJECT_OPTION_VALUE,
+                description="Reject this stage and stop the job",
+            )
+        )
         super().__init__(
-            placeholder="Pick an option to proceed with...",
+            placeholder="Pick an option (or Reject)...",
             min_values=1,
             max_values=1,
             options=select_options,
@@ -524,7 +534,7 @@ class _DecisionOptionSelect(discord.ui.Select):
 
 
 class ApprovalView(discord.ui.View):
-    """Approve/Reject buttons (plus optional option picker) in #approvals."""
+    """Approve/Reject buttons (or option picker with Reject) in #approvals."""
 
     def __init__(
         self,
@@ -538,6 +548,18 @@ class ApprovalView(discord.ui.View):
         self.job_id = job_id
         if options and len(options) >= 2:
             self.add_item(_DecisionOptionSelect(self, options))
+        else:
+            approve_btn = discord.ui.Button(
+                label="Approve", style=discord.ButtonStyle.green, row=1
+            )
+            approve_btn.callback = self._on_approve  # type: ignore[method-assign]
+            self.add_item(approve_btn)
+
+            reject_btn = discord.ui.Button(
+                label="Reject", style=discord.ButtonStyle.red, row=1
+            )
+            reject_btn.callback = self._on_reject  # type: ignore[method-assign]
+            self.add_item(reject_btn)
 
     def _is_authorized(self, interaction: discord.Interaction) -> bool:
         return OWNER_USER_ID is None or interaction.user.id == OWNER_USER_ID
@@ -549,6 +571,10 @@ class ApprovalView(discord.ui.View):
             await interaction.response.send_message(
                 "Only the owner can select an option.", ephemeral=True
             )
+            return
+
+        if chosen == REJECT_OPTION_VALUE:
+            await self._reject_job(interaction)
             return
 
         current = self.db.get(self.job_id)
@@ -587,10 +613,7 @@ class ApprovalView(discord.ui.View):
                     silent=SILENT_THREAD_UPDATES,
                 )
 
-    @discord.ui.button(label="Approve", style=discord.ButtonStyle.green, row=1)
-    async def approve_button(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ) -> None:
+    async def _on_approve(self, interaction: discord.Interaction) -> None:
         if not self._is_authorized(interaction):
             await interaction.response.send_message("Only the owner can approve.", ephemeral=True)
             return
@@ -615,14 +638,13 @@ class ApprovalView(discord.ui.View):
         if updated.status == "done":
             await self.bot.offer_git_commit(updated)
 
-    @discord.ui.button(label="Reject", style=discord.ButtonStyle.red, row=1)
-    async def reject_button(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ) -> None:
+    async def _on_reject(self, interaction: discord.Interaction) -> None:
         if not self._is_authorized(interaction):
             await interaction.response.send_message("Only the owner can reject.", ephemeral=True)
             return
+        await self._reject_job(interaction)
 
+    async def _reject_job(self, interaction: discord.Interaction) -> None:
         updated = self.db.reject(self.job_id, f"Rejected by {interaction.user.name}")
         if not updated:
             await interaction.response.send_message(
