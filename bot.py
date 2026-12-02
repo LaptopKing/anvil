@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import signal
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import unquote
@@ -141,9 +142,27 @@ def extract_media_paths_from_output(output: str) -> list[str]:
 
 
 _OPTION_LINE_RE = re.compile(
-    r"^\s*(?:[-*]\s+)?(?:Option\s+)?(\d{1,2})[.):]\s+(.+?)\s*$",
+    r"^\s*(?:[-*]\s+)?(?:\*\*)?(?:(?:Option|Choice)\s+)?(\d{1,2})(?:\*\*)?[.):]\s+(.+?)\s*$",
     re.IGNORECASE,
 )
+_EXPLICIT_OPTION_PREFIX_RE = re.compile(
+    r"^\s*(?:[-*]\s+)?(?:\*\*)?(?:Option|Choice)\s+(\d{1,2})(?:\*\*)?[.):]\s+(.+?)\s*$",
+    re.IGNORECASE,
+)
+_DECISION_CONTEXT_RE = re.compile(
+    r"\b(?:options?|choices?|pick(?:\s+one|\s+an?\s+option|\s+a\s+\w+)?|"
+    r"choose(?:\s+one|\s+an?\s+option|\s+a\s+\w+)?|select\s+an?\s+option|"
+    r"which\s+(?:one|option|choice|direction|approach|variant|style|design)|"
+    r"decision\s+needed|your\s+pick)\b",
+    re.IGNORECASE,
+)
+_NON_DECISION_HEADING_RE = re.compile(
+    r"^\s*(?:#{1,6}\s+)?(?:\*\*)?(?:why\b|what\s+changed\b|changes\b|"
+    r"verification\b|summary\b|findings\b|issues\b|root\s+cause\b|"
+    r"how\s+it\s+works\b|tests?\b|files\b)",
+    re.IGNORECASE,
+)
+_HEADING_LINE_RE = re.compile(r"^\s*#{1,6}\s+\S")
 _MD_FILE_LINK_RE = re.compile(r"!?\[[^\]]*\]\(file://[^)]+\)")
 _MD_INLINE_LINK_RE = re.compile(r"!?\[([^\]]*)\]\([^)]+\)")
 
@@ -157,27 +176,66 @@ def _clean_option_label(raw: str) -> str:
 
 
 def extract_decision_options(output: str) -> list[tuple[str, str]]:
-    """Extract sequential numbered options (1., 2., ...) for Discord Select menus."""
+    """Extract sequential numbered decision options for Discord Select menus.
+
+    Only triggers when items use an explicit `Option N:` / `Choice N:` prefix or
+    appear under a decision/options heading or prompt, avoiding false positives
+    on ordinary numbered lists in stage summaries.
+    """
     if not output:
         return []
     options: list[tuple[str, str]] = []
     expected_num = 1
+    in_code_block = False
+    in_decision_context = False
+
     for line in output.splitlines():
-        match = _OPTION_LINE_RE.match(line)
-        if not match:
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_code_block = not in_code_block
             continue
-        num = int(match.group(1))
-        if num != expected_num:
-            if options:
+        if in_code_block:
+            continue
+
+        is_heading = bool(_HEADING_LINE_RE.match(line))
+        if is_heading and options:
+            if len(options) >= 2:
+                break
+            options = []
+            expected_num = 1
+
+        match = _OPTION_LINE_RE.match(line)
+        if match:
+            num = int(match.group(1))
+            is_explicit_prefix = bool(_EXPLICIT_OPTION_PREFIX_RE.match(line))
+            if not options:
+                if num != 1 or not (is_explicit_prefix or in_decision_context):
+                    continue
+            elif num != expected_num:
+                if len(options) >= 2:
+                    break
+                options = []
+                expected_num = 1
+                if num != 1 or not (is_explicit_prefix or in_decision_context):
+                    continue
+
+            label = _clean_option_label(match.group(2))
+            if not label:
+                continue
+            options.append((str(num), label))
+            expected_num += 1
+            if len(options) >= 25:
                 break
             continue
-        label = _clean_option_label(match.group(2))
-        if not label:
-            continue
-        options.append((str(num), label))
-        expected_num += 1
-        if len(options) >= 25:
-            break
+
+        if stripped:
+            if _NON_DECISION_HEADING_RE.match(line):
+                in_decision_context = False
+            elif _DECISION_CONTEXT_RE.search(line):
+                in_decision_context = True
+            elif is_heading:
+                in_decision_context = False
+
     return options if len(options) >= 2 else []
 
 
@@ -538,7 +596,7 @@ REJECT_OPTION_VALUE = "__reject__"
 
 
 class _DecisionOptionSelect(discord.ui.Select):
-    """Dropdown in #approvals to pick one of the agent's listed options (or Reject)."""
+    """Dropdown in #approvals to pick one of the agent's listed options."""
 
     def __init__(self, job_id: int, options: list[tuple[str, str]]) -> None:
         select_options = [
@@ -546,17 +604,10 @@ class _DecisionOptionSelect(discord.ui.Select):
                 label=f"{num}. {label}"[:100],
                 value=f"{num}. {label}"[:100],
             )
-            for num, label in options[:24]
+            for num, label in options[:25]
         ]
-        select_options.append(
-            discord.SelectOption(
-                label="Reject (stop job)",
-                value=REJECT_OPTION_VALUE,
-                description="Reject this stage and stop the job",
-            )
-        )
         super().__init__(
-            placeholder="Pick an option (or Reject)...",
+            placeholder="Pick an option (or Approve/Reject below)...",
             min_values=1,
             max_values=1,
             options=select_options,
@@ -566,7 +617,7 @@ class _DecisionOptionSelect(discord.ui.Select):
 
 
 class ApprovalView(discord.ui.View):
-    """Approve/Reject buttons (or option picker with Reject) in #approvals."""
+    """Approve/Reject buttons (plus optional decision picker) in #approvals."""
 
     def __init__(
         self,
@@ -580,23 +631,22 @@ class ApprovalView(discord.ui.View):
         self.job_id = job_id
         if options and len(options) >= 2:
             self.add_item(_DecisionOptionSelect(job_id, options))
-        else:
-            self.add_item(
-                discord.ui.Button(
-                    label="Approve",
-                    style=discord.ButtonStyle.green,
-                    row=1,
-                    custom_id=f"anvil:approve:{job_id}",
-                )
+        self.add_item(
+            discord.ui.Button(
+                label="Approve",
+                style=discord.ButtonStyle.green,
+                row=1,
+                custom_id=f"anvil:approve:{job_id}",
             )
-            self.add_item(
-                discord.ui.Button(
-                    label="Reject",
-                    style=discord.ButtonStyle.red,
-                    row=1,
-                    custom_id=f"anvil:reject:{job_id}",
-                )
+        )
+        self.add_item(
+            discord.ui.Button(
+                label="Reject",
+                style=discord.ButtonStyle.red,
+                row=1,
+                custom_id=f"anvil:reject:{job_id}",
             )
+        )
 
     def _is_authorized(self, interaction: discord.Interaction) -> bool:
         return OWNER_USER_ID is None or interaction.user.id == OWNER_USER_ID
@@ -917,21 +967,43 @@ class AnvilBot(discord.Client):
         self._quota_backoff_until: datetime | None = None
         self._interrupted_jobs: list[Job] = []
 
+    def _load_quota_backoff(self) -> datetime | None:
+        raw = self.db.get_state("quota_backoff_until")
+        if not raw:
+            return None
+        try:
+            until = datetime.fromisoformat(raw)
+        except ValueError:
+            self.db.set_state("quota_backoff_until", None)
+            return None
+        if until.tzinfo is None:
+            until = until.replace(tzinfo=timezone.utc)
+        if datetime.now(timezone.utc) >= until:
+            self.db.set_state("quota_backoff_until", None)
+            return None
+        return until
+
+    def _clear_quota_backoff(self) -> None:
+        self._quota_backoff_until = None
+        self.db.set_state("quota_backoff_until", None)
+
     def _is_in_quota_backoff(self) -> bool:
         if self._quota_backoff_until is None:
             return False
         if datetime.now(timezone.utc) >= self._quota_backoff_until:
-            self._quota_backoff_until = None
+            self._clear_quota_backoff()
             return False
         return True
 
     def _activate_quota_backoff(self) -> datetime:
         until = datetime.now(timezone.utc) + timedelta(minutes=QUOTA_BACKOFF_MINUTES)
         self._quota_backoff_until = until
+        self.db.set_state("quota_backoff_until", until.isoformat())
         return until
 
     async def setup_hook(self) -> None:
-        self._interrupted_jobs = self.db.fail_interrupted_running_jobs()
+        self._quota_backoff_until = self._load_quota_backoff()
+        self._interrupted_jobs = self.db.requeue_interrupted_running_jobs()
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
             loop.add_signal_handler(
@@ -1036,10 +1108,51 @@ class AnvilBot(discord.Client):
                 if self._interrupted_jobs:
                     ids = ", ".join(f"#{j.id}" for j in self._interrupted_jobs)
                     await work_log.send(
-                        f"Marked interrupted running job(s) as failed on startup: {ids}."
+                        f"Re-queued interrupted running job(s) on startup: {ids}."
+                    )
+                if self._is_in_quota_backoff() and self._quota_backoff_until:
+                    await work_log.send(
+                        f"Quota backoff active until `{self._quota_backoff_until.isoformat()}` "
+                        "(queued items will wait, or run `!resume`)."
                     )
             for job in self._interrupted_jobs:
-                await self.sync_progress(job, note="Marked failed after bot restart.")
+                await self.sync_progress(job, note="Re-queued after bot restart.")
+
+    async def _perform_safe_restart(
+        self, message: discord.Message | None = None, *, reexec: bool = True
+    ) -> list[Job]:
+        """Safely pause dispatch, cancel active tasks, re-queue running jobs, and restart."""
+        self._shutting_down = True
+        self.process_queue.cancel()
+        self.scan_for_proposals.cancel()
+        active = list(self._active_tasks.values())
+        for task in active:
+            task.cancel()
+        if active:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*active, return_exceptions=True),
+                    timeout=5.0,
+                )
+            except asyncio.TimeoutError:
+                pass
+        requeued = self.db.requeue_interrupted_running_jobs("Re-queued by safe !restart.")
+        for job in requeued:
+            await self.sync_progress(job, note="Re-queued by safe !restart.")
+        summary = (
+            f"Safely restarting Anvil — re-queued {len(requeued)} running job(s). "
+            "All unfinished queued jobs will resume automatically once online."
+        )
+        if message is not None:
+            await message.reply(summary)
+        else:
+            work_log = self.get_channel(WORK_LOG_CHANNEL_ID)
+            if isinstance(work_log, discord.abc.Messageable):
+                await work_log.send(summary)
+        if reexec:
+            await self.close()
+            os.execv(sys.executable, [sys.executable, *sys.argv])
+        return requeued
 
     async def graceful_shutdown(self, sig: signal.Signals) -> None:
         if self._shutting_down:
@@ -1131,9 +1244,12 @@ class AnvilBot(discord.Client):
                 return
             if content == "!resume":
                 self._queue_paused = False
-                self._quota_backoff_until = None
+                self._clear_quota_backoff()
                 await message.reply("Queue worker resumed and quota backoff cleared.")
                 self._schedule_dispatch()
+                return
+            if content == "!restart":
+                await self._perform_safe_restart(message)
                 return
 
         if message.channel.id == PROPOSALS_CHANNEL_ID and (
@@ -1236,9 +1352,18 @@ class AnvilBot(discord.Client):
             )
             img_note = f" with {len(saved_paths)} image(s)" if saved_paths else ""
             effort_note = f", effort=`{route.effort}`" if route.effort else ""
+            wait_note = ""
+            if self._is_in_quota_backoff() and self._quota_backoff_until:
+                wait_note = (
+                    f" Waiting in queue for quota reset until `{self._quota_backoff_until.isoformat()}` "
+                    "(or `!resume`)."
+                )
+            elif self._queue_paused:
+                wait_note = " Queue is paused (use `!resume` when ready)."
             queued_msg = (
                 f"Queued job **#{job.id}** (`{job.pipeline}`, {route_reason}{effort_note}){img_note} "
                 f"at stage `{job.stage}` (`{chosen_dir}`). Reply in this thread anytime to steer or follow up."
+                f"{wait_note}"
             )
             try:
                 thread = await message.create_thread(
@@ -1545,6 +1670,39 @@ class AnvilBot(discord.Client):
             thread = self.get_channel(job.thread_id) if job.thread_id else None
 
             if not ok:
+                if is_quota_error(output):
+                    until = self._activate_quota_backoff()
+                    if stream_msg is not None:
+                        try:
+                            await stream_msg.edit(
+                                content=f"**[{job.stage.upper()}]** **[PAUSED — QUOTA LIMIT]**"
+                            )
+                        except discord.HTTPException:
+                            pass
+                    requeued_job = (
+                        self.db.requeue_job(
+                            job.id,
+                            reason=f"Paused (quota/rate limit): {output[:500]}",
+                        )
+                        or job
+                    )
+                    await self.sync_progress(
+                        requeued_job,
+                        note=f"Waiting for quota reset until {until.isoformat()} (re-queued).",
+                    )
+                    quota_msg = (
+                        f"Quota/rate-limit reached on job **#{job.id}** (`{job.stage}`). "
+                        f"Re-queued **#{job.id}** (not failed) and paused queue dispatch until "
+                        f"`{until.isoformat()}` (or `!resume`). Keep adding ideas — they will stay queued."
+                    )
+                    for dest in (work_log, thread):
+                        if isinstance(dest, discord.abc.Messageable):
+                            await dest.send(
+                                quota_msg,
+                                **({"silent": SILENT_THREAD_UPDATES} if dest is thread else {}),
+                            )
+                    return
+
                 if stream_msg is not None:
                     try:
                         await stream_msg.edit(content=f"**[{job.stage.upper()}]** **[FAILED]**")
@@ -1553,14 +1711,6 @@ class AnvilBot(discord.Client):
                 self.db.mark_failed(job.id, output)
                 failed_job = self.db.get(job.id) or job
                 await self.sync_progress(failed_job, note=output)
-                if is_quota_error(output):
-                    self._queue_paused = True
-                    until = self._activate_quota_backoff()
-                    if isinstance(work_log, discord.abc.Messageable):
-                        await work_log.send(
-                            f"Quota/rate-limit error on job **#{job.id}**. "
-                            f"Paused queue worker until `{until.isoformat()}` (or `!resume`)."
-                        )
                 embed, attachment = build_output_payload(
                     title=f"Job #{job.id} failed at {job.stage}",
                     header=f"**Idea:** {_clip_inline(job.idea, 240)}",

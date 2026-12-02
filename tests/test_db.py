@@ -209,5 +209,38 @@ class TestQueueDB(unittest.TestCase):
         self.assertEqual(c3.id, j2.id)
 
 
+    def test_requeue_job_and_interrupted_running_jobs_and_bot_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = QueueDB(Path(tmp) / "queue.db")
+            j1 = db.enqueue("Running job", "/tmp/a", pipeline="feature", stage="build")
+            j2 = db.enqueue("Queued job", "/tmp/b", pipeline="feature", stage="build")
+            c1 = db.claim_next_queued()
+            assert c1 is not None
+            self.assertEqual(c1.status, "running")
+
+            requeued = db.requeue_interrupted_running_jobs("Re-queued by test.")
+            self.assertEqual([j.id for j in requeued], [j1.id])
+            j1_after = db.get(j1.id)
+            j2_after = db.get(j2.id)
+            assert j1_after is not None and j2_after is not None
+            self.assertEqual(j1_after.status, "queued")
+            self.assertEqual(j1_after.last_output, "Re-queued by test.")
+            self.assertEqual(j2_after.status, "queued")
+
+            c1_again = db.claim_next_queued()
+            assert c1_again is not None
+            db.requeue_job(c1_again.id, reason="Quota pause")
+            j1_quota = db.get(j1.id)
+            assert j1_quota is not None
+            self.assertEqual(j1_quota.status, "queued")
+            self.assertEqual(j1_quota.last_output, "Quota pause")
+
+            self.assertIsNone(db.get_state("quota_backoff_until"))
+            db.set_state("quota_backoff_until", "2026-12-02T12:00:00+00:00")
+            self.assertEqual(db.get_state("quota_backoff_until"), "2026-12-02T12:00:00+00:00")
+            db.set_state("quota_backoff_until", None)
+            self.assertIsNone(db.get_state("quota_backoff_until"))
+
+
 if __name__ == "__main__":
     unittest.main()

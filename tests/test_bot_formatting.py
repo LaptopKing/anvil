@@ -120,6 +120,7 @@ class TestBotFormatting(unittest.TestCase):
 
     def test_extract_decision_options_parses_numbered_choices(self) -> None:
         output = (
+            "## Options\n"
             "1. **Open Book + 4-Bar Chart (Book option):** [quadrel-logo-1-book.png](file:///a/1.png)\n"
             "2. **2x2 Interlocking Tiles:**\n"
             "3. **Isometric 3x3 Block Cube:**\n"
@@ -137,7 +138,45 @@ class TestBotFormatting(unittest.TestCase):
                 ("5", "Retro CRT Monitor + Chart"),
             ],
         )
-        self.assertEqual(bot_mod.extract_decision_options("1. Only one item"), [])
+        self.assertEqual(bot_mod.extract_decision_options("## Options\n1. Only one item"), [])
+
+    def test_extract_decision_options_ignores_report_lists_and_code_blocks(self) -> None:
+        report_output = (
+            "### Why the Previous Update Felt Too Similar & Crowded\n"
+            "1. **Voiceover & backing track:** Legacy `1.10x` delivery felt hurried.\n"
+            "2. **Visual clutter:** Every shot stacked a top badge and particles.\n\n"
+            "### What Changed\n"
+            "1. Lowered natural tone base speeds.\n"
+            "2. Added clean diagram overlays.\n"
+            "```markdown\n"
+            "Option 1: Not a real option\n"
+            "Option 2: Still inside code block\n"
+            "```\n"
+        )
+        self.assertEqual(bot_mod.extract_decision_options(report_output), [])
+
+    def test_extract_decision_options_supports_explicit_option_prefix_and_later_prompt(self) -> None:
+        explicit_prefix = (
+            "Option 1: Keep the current pacing\n"
+            "Option 2: Slow down by 10%\n"
+        )
+        self.assertEqual(
+            bot_mod.extract_decision_options(explicit_prefix),
+            [("1", "Keep the current pacing"), ("2", "Slow down by 10%")],
+        )
+
+        mixed_output = (
+            "### What Changed\n"
+            "1. Updated voiceover\n"
+            "2. Updated renderer\n\n"
+            "### Which direction would you prefer?\n"
+            "1. Deeper bass\n"
+            "2. Faster pacing\n"
+        )
+        self.assertEqual(
+            bot_mod.extract_decision_options(mixed_output),
+            [("1", "Deeper bass"), ("2", "Faster pacing")],
+        )
 
 
 class TestApprovalViewOptions(unittest.IsolatedAsyncioTestCase):
@@ -147,7 +186,7 @@ class TestApprovalViewOptions(unittest.IsolatedAsyncioTestCase):
             job = db.enqueue("Make 5 logos", "/tmp/quadrel", pipeline="product", stage="iterate")
             claimed = db.claim_next_queued()
             assert claimed is not None
-            db.mark_awaiting_approval(claimed.id, "1. Option A\n2. Option B")
+            db.mark_awaiting_approval(claimed.id, "## Options\n1. Option A\n2. Option B")
 
             bot = MagicMock()
             bot.db = db
@@ -162,9 +201,12 @@ class TestApprovalViewOptions(unittest.IsolatedAsyncioTestCase):
             selects = [c for c in view.children if isinstance(c, discord.ui.Select)]
             buttons = [c for c in view.children if isinstance(c, discord.ui.Button)]
             self.assertEqual(len(selects), 1)
-            self.assertEqual(len(buttons), 0)
-            self.assertEqual(len(selects[0].options), 3)
-            self.assertEqual(selects[0].options[-1].value, bot_mod.REJECT_OPTION_VALUE)
+            self.assertEqual([b.label for b in buttons], ["Approve", "Reject"])
+            self.assertEqual(len(selects[0].options), 2)
+            self.assertEqual(
+                [o.value for o in selects[0].options],
+                ["1. Option A", "2. Option B"],
+            )
 
             interaction = MagicMock()
             interaction.user = MagicMock(id=bot_mod.OWNER_USER_ID or 1, mention="<@1>")
@@ -588,12 +630,53 @@ class TestSelfHealingRunner(unittest.IsolatedAsyncioTestCase):
                 return False, "429 RESOURCE_EXHAUSTED", ""
 
             bot._queue_paused = False
-            bot._activate_quota_backoff = MagicMock()
+            bot._activate_quota_backoff = MagicMock(
+                return_value=bot_mod.datetime(2099, 1, 1, tzinfo=bot_mod.timezone.utc)
+            )
             with patch.object(bot_mod, "run_stage", side_effect=fake_quota_stage):
                 await AnvilBot._run_claimed_job(bot, c2)
 
             self.assertEqual(quota_calls, 1)
-            self.assertTrue(bot._queue_paused)
+            bot._activate_quota_backoff.assert_called_once()
+            self.assertFalse(bot._queue_paused)
+            c2_after = db.get(c2.id)
+            assert c2_after is not None
+            self.assertEqual(c2_after.status, "queued")
+
+    async def test_persisted_quota_backoff_and_safe_restart_requeues_running(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = QueueDB(Path(tmp) / "queue.db")
+            j_run = db.enqueue("In-flight job", tmp, pipeline="feature", stage="build")
+            claimed = db.claim_next_queued()
+            assert claimed is not None
+
+            bot = MagicMock(spec=AnvilBot)
+            bot.db = db
+            bot._shutting_down = False
+            bot._quota_backoff_until = None
+            bot._active_tasks = {}
+            bot.process_queue = MagicMock()
+            bot.scan_for_proposals = MagicMock()
+            bot.sync_progress = AsyncMock()
+            bot.get_channel = MagicMock(return_value=None)
+
+            until = AnvilBot._activate_quota_backoff(bot)
+            loaded = AnvilBot._load_quota_backoff(bot)
+            self.assertEqual(loaded, until)
+            AnvilBot._clear_quota_backoff(bot)
+            self.assertIsNone(AnvilBot._load_quota_backoff(bot))
+
+            reply_msg = MagicMock()
+            reply_msg.reply = AsyncMock()
+            requeued = await AnvilBot._perform_safe_restart(bot, reply_msg, reexec=False)
+            self.assertEqual([j.id for j in requeued], [j_run.id])
+            self.assertTrue(bot._shutting_down)
+            bot.process_queue.cancel.assert_called_once()
+            bot.scan_for_proposals.cancel.assert_called_once()
+            reply_msg.reply.assert_awaited_once()
+            after = db.get(j_run.id)
+            assert after is not None
+            self.assertEqual(after.status, "queued")
 
 
 if __name__ == "__main__":

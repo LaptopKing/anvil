@@ -135,6 +135,15 @@ class QueueDB:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS bot_state (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
 
     @staticmethod
     def _row_to_job(row: sqlite3.Row) -> Job:
@@ -364,6 +373,53 @@ class QueueDB:
                 (error, _now(), job_id),
             )
 
+    def requeue_job(self, job_id: int, reason: str = "") -> Job | None:
+        """Return a job to 'queued' status without losing its stage or conversation."""
+        with self._connect() as conn:
+            if reason:
+                conn.execute(
+                    """
+                    UPDATE jobs
+                    SET status = 'queued', last_output = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (reason, _now(), job_id),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE jobs
+                    SET status = 'queued', updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (_now(), job_id),
+                )
+        return self.get(job_id)
+
+    def get_state(self, key: str) -> str | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT value FROM bot_state WHERE key = ?",
+                (key,),
+            ).fetchone()
+        return str(row["value"]) if row else None
+
+    def set_state(self, key: str, value: str | None) -> None:
+        with self._connect() as conn:
+            if value is None:
+                conn.execute("DELETE FROM bot_state WHERE key = ?", (key,))
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO bot_state (key, value, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET
+                        value = excluded.value,
+                        updated_at = excluded.updated_at
+                    """,
+                    (key, value, _now()),
+                )
+
     def approve(self, job_id: int) -> Job | None:
         job = self.get(job_id)
         if not job or job.status != "awaiting_approval":
@@ -520,6 +576,29 @@ class QueueDB:
                 """,
                 (project_dir, fingerprint, now),
             )
+
+    def requeue_interrupted_running_jobs(
+        self, reason: str = "Re-queued after Anvil restart."
+    ) -> list[Job]:
+        """Reset any 'running' jobs back to 'queued' so they resume on startup."""
+        now = _now()
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM jobs WHERE status = 'running' ORDER BY id ASC"
+            ).fetchall()
+            if not rows:
+                return []
+            conn.execute(
+                "UPDATE jobs SET status = 'queued', last_output = ?, updated_at = ? WHERE status = 'running'",
+                (reason, now),
+            )
+            ids = [int(r["id"]) for r in rows]
+            placeholders = ",".join("?" for _ in ids)
+            updated = conn.execute(
+                f"SELECT * FROM jobs WHERE id IN ({placeholders}) ORDER BY id ASC",
+                ids,
+            ).fetchall()
+        return [self._row_to_job(r) for r in updated]
 
     def fail_interrupted_running_jobs(
         self, reason: str = "Interrupted by Anvil restart."
