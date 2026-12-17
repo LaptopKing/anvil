@@ -160,6 +160,42 @@ class TestRunner(unittest.TestCase):
             self.assertEqual(remote, "")
             self.assertIsNone(get_git_change_report(repo))
 
+    def test_git_excludes_anvil_scratch_dirs_and_rejects_flag_remote(self) -> None:
+        from runner import git_push_current_branch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            subprocess.run(["git", "-C", str(repo), "init"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+            (repo / ".anvil-attachments").mkdir()
+            (repo / ".anvil-attachments" / "shot.png").write_bytes(b"png")
+            (repo / ".anvil-proposals").mkdir()
+            (repo / ".anvil-proposals" / "ev.png").write_bytes(b"png")
+
+            self.assertIsNone(get_git_change_report(repo))
+
+            (repo / "app.py").write_text("print('ok')\n", encoding="utf-8")
+            report = get_git_change_report(repo)
+            assert report is not None
+            self.assertEqual(report["created"], ["app.py"])
+
+            ok, _, _ = git_commit_all(repo, "Add app")
+            self.assertTrue(ok)
+            tracked = subprocess.run(
+                ["git", "-C", str(repo), "ls-files"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.splitlines()
+            self.assertEqual(tracked, ["app.py"])
+
+            ok_push, msg_push = git_push_current_branch(repo, "--upload-pack=evil")
+            self.assertFalse(ok_push)
+            self.assertIn("Invalid git remote name", msg_push)
+            ok_empty, _ = git_push_current_branch(repo, "")
+            self.assertFalse(ok_empty)
+
     def test_classify_idea_project_parses_route_json(self) -> None:
         import asyncio
         import json

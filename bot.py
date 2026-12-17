@@ -878,8 +878,8 @@ class ProjectRouteView(discord.ui.View):
                 "Only the owner can choose a project.", ephemeral=True
             )
             return
-        chosen_dir = PROJECTS_ROOT / project_name
-        if not chosen_dir.is_dir():
+        chosen_dir = AnvilBot._resolve_existing_project_dir(project_name)
+        if chosen_dir is None:
             await interaction.response.send_message(
                 f"Project `{project_name}` no longer exists in `{PROJECTS_ROOT}`.",
                 ephemeral=True,
@@ -1435,7 +1435,14 @@ class AnvilBot(discord.Client):
     @staticmethod
     def _resolve_existing_project_dir(name: str) -> Path | None:
         cleaned = name.strip()
-        if not cleaned or "/" in cleaned or "\\" in cleaned or not PROJECTS_ROOT.is_dir():
+        if (
+            not cleaned
+            or cleaned in (".", "..")
+            or cleaned.startswith(".")
+            or "/" in cleaned
+            or "\\" in cleaned
+            or not PROJECTS_ROOT.is_dir()
+        ):
             return None
         direct = PROJECTS_ROOT / cleaned
         if direct.is_dir():

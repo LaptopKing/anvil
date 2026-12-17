@@ -97,6 +97,15 @@ class TestIdeaRouter(unittest.TestCase):
             self.assertEqual(summaries[0][0], "notex")
             self.assertIn("Notes app", summaries[0][1])
 
+    def test_rejects_traversal_and_hidden_project_prefixes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".hidden").mkdir()
+            for prefix in ("..", ".", ".hidden"):
+                route = detect_idea_route(f"{prefix}: Fix bug", root, use_cephalo=False)
+                self.assertIsNone(route.project_dir)
+                self.assertTrue(route.needs_confirmation)
+
 
 if __name__ == "__main__":
     unittest.main()

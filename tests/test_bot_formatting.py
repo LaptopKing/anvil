@@ -678,6 +678,35 @@ class TestSelfHealingRunner(unittest.IsolatedAsyncioTestCase):
             assert after is not None
             self.assertEqual(after.status, "queued")
 
+    async def test_resolve_existing_project_dir_and_pick_reject_traversal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".git").mkdir()
+            (root / "realproj").mkdir()
+
+            with patch.object(bot_mod, "PROJECTS_ROOT", root):
+                for bad in ("..", ".", ".git", "/etc"):
+                    self.assertIsNone(AnvilBot._resolve_existing_project_dir(bad))
+                self.assertEqual(
+                    AnvilBot._resolve_existing_project_dir("realproj"),
+                    root / "realproj",
+                )
+
+                mock_bot = MagicMock(spec=AnvilBot)
+                mock_bot._finalize_project_assignment = AsyncMock()
+                view = bot_mod.ProjectRouteView(mock_bot, 1, ["realproj"], "realproj")
+                interaction = MagicMock()
+                interaction.user = MagicMock(id=1)
+                interaction.response = MagicMock()
+                interaction.response.send_message = AsyncMock()
+
+                with patch.object(bot_mod, "OWNER_USER_ID", None):
+                    await view.handle_pick_existing(interaction, "..")
+                    await view.handle_pick_existing(interaction, "/etc")
+
+                mock_bot._finalize_project_assignment.assert_not_called()
+                self.assertEqual(interaction.response.send_message.await_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

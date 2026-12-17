@@ -335,12 +335,17 @@ def _run_git(work_dir: Path, *args: str, timeout: float = 15.0) -> tuple[bool, s
         return False, str(exc)
 
 
+ANVIL_GIT_EXCLUDES = (":!.anvil-attachments", ":!.anvil-proposals")
+
+
 def get_git_change_report(work_dir: Path) -> dict[str, object] | None:
     """Return branch, created/modified/deleted files, and diffstat if work_dir is a dirty git repo."""
     ok, inside = _run_git(work_dir, "rev-parse", "--is-inside-work-tree")
     if not ok or inside.strip() != "true":
         return None
-    ok_status, status_out = _run_git(work_dir, "status", "--porcelain")
+    ok_status, status_out = _run_git(
+        work_dir, "status", "--porcelain", "--", ".", *ANVIL_GIT_EXCLUDES
+    )
     if not ok_status or not status_out.strip():
         return None
 
@@ -372,7 +377,7 @@ def get_git_change_report(work_dir: Path) -> dict[str, object] | None:
 
 def git_commit_all(work_dir: Path, message: str) -> tuple[bool, str, str]:
     """Stage all changes and commit; return (ok, output, remote_name)."""
-    ok_add, add_out = _run_git(work_dir, "add", "-A")
+    ok_add, add_out = _run_git(work_dir, "add", "-A", "--", ".", *ANVIL_GIT_EXCLUDES)
     if not ok_add:
         return False, add_out or "git add failed", ""
     ok_commit, commit_out = _run_git(work_dir, "commit", "-m", message)
@@ -386,9 +391,14 @@ def git_commit_all(work_dir: Path, message: str) -> tuple[bool, str, str]:
 
 def git_push_current_branch(work_dir: Path, remote_name: str = "origin") -> tuple[bool, str]:
     """Push the current branch to remote_name (setting upstream if needed)."""
+    remote_clean = remote_name.strip()
+    if not remote_clean or remote_clean.startswith("-") or any(ch.isspace() for ch in remote_clean):
+        return False, f"Invalid git remote name: {remote_name!r}"
     ok_branch, branch = _run_git(work_dir, "rev-parse", "--abbrev-ref", "HEAD")
     branch_name = branch.strip() if ok_branch and branch.strip() else "HEAD"
-    ok_push, push_out = _run_git(work_dir, "push", "-u", remote_name, branch_name, timeout=30.0)
+    ok_push, push_out = _run_git(
+        work_dir, "push", "-u", remote_clean, branch_name, timeout=30.0
+    )
     return ok_push, push_out or ("Pushed." if ok_push else "git push failed")
 
 

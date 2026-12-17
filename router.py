@@ -195,7 +195,13 @@ def detect_idea_route(
     if ":" in text:
         prefix, rest = text.split(":", 1)
         candidate_name = prefix.strip()
-        if candidate_name and "/" not in candidate_name and "\\" not in candidate_name:
+        if (
+            candidate_name
+            and candidate_name not in (".", "..")
+            and not candidate_name.startswith(".")
+            and "/" not in candidate_name
+            and "\\" not in candidate_name
+        ):
             candidate = projects_root / candidate_name
             if candidate.is_dir():
                 task = rest.strip() or text
