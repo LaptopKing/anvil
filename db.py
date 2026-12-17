@@ -62,8 +62,9 @@ class QueueDB:
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=5.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000")
         try:
             with conn:
                 yield conn
@@ -72,6 +73,8 @@ class QueueDB:
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
+            if str(self.db_path) != ":memory:":
+                conn.execute("PRAGMA journal_mode=WAL")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS jobs (
@@ -151,6 +154,12 @@ class QueueDB:
                 )
                 """
             )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_status_id ON jobs(status, id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_thread_id ON jobs(thread_id, id DESC)")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_proposals_project_status ON proposals(project_dir, status, id DESC)"
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_proposals_status_id ON proposals(status, id DESC)")
 
     @staticmethod
     def _row_to_job(row: sqlite3.Row) -> Job:
