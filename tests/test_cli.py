@@ -151,6 +151,28 @@ class TestAnvilCLI(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("--limit must be a positive integer", err)
 
+    def test_global_flags_after_subcommand_and_reject_queued_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "queue.db"
+            root = Path(tmp) / "projects"
+            root.mkdir()
+            qdb = QueueDB(db_path)
+            job = qdb.enqueue("queued task", str(root / "app"))
+
+            code, out, _ = self._run_cli(
+                ["doctor", "--db", str(db_path), "--projects-root", str(root), "--json"]
+            )
+            self.assertEqual(code, 0)
+            self.assertTrue(json.loads(out)["projects_root_exists"])
+
+            code, out, _ = self._run_cli(["status", "--db", str(db_path), "--json"])
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(out)["counts"]["queued"], 1)
+
+            code, _, err = self._run_cli(["reject", str(job.id), "--db", str(db_path)])
+            self.assertEqual(code, 1)
+            self.assertIn("not awaiting_approval", err)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -240,6 +240,29 @@ class TestRunner(unittest.TestCase):
         self.assertTrue(is_timeout_error("error: print timeout after 15m0s"))
         self.assertFalse(is_timeout_error("All 12 tests passed"))
 
+    def test_git_push_rejects_detached_head_and_missing_harness_returns_error(self) -> None:
+        import asyncio
+
+        from runner import git_push_current_branch, scan_project_for_proposal
+
+        with patch("runner._run_git", return_value=(True, "HEAD")):
+            ok, msg = git_push_current_branch(Path("/tmp"), "origin")
+            self.assertFalse(ok)
+            self.assertIn("detached HEAD", msg)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            project_dir = Path(tmp)
+            with patch.dict(
+                "os.environ",
+                {
+                    "AGENT_HARNESS": "custom",
+                    "AGENT_PROPOSAL_CMD": "/nonexistent/anvil-missing-bin {prompt}",
+                },
+            ):
+                res = asyncio.run(scan_project_for_proposal(project_dir))
+                self.assertIsNone(res.proposal)
+                self.assertTrue(bool(res.error))
+
 
 if __name__ == "__main__":
     unittest.main()

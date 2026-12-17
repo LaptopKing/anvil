@@ -256,10 +256,12 @@ class QueueDB:
             if not row:
                 return None
             now = _now()
-            conn.execute(
-                "UPDATE jobs SET status = 'running', updated_at = ? WHERE id = ?",
+            cur = conn.execute(
+                "UPDATE jobs SET status = 'running', updated_at = ? WHERE id = ? AND status = 'queued'",
                 (now, row["id"]),
             )
+            if cur.rowcount != 1:
+                return None
             updated = conn.execute(
                 "SELECT * FROM jobs WHERE id = ?", (row["id"],)
             ).fetchone()
@@ -330,14 +332,16 @@ class QueueDB:
             return None
         new_idea = idea.strip() if idea is not None else job.idea
         with self._connect() as conn:
-            conn.execute(
+            cur = conn.execute(
                 """
                 UPDATE jobs
                 SET work_dir = ?, idea = ?, status = 'queued', updated_at = ?
-                WHERE id = ?
+                WHERE id = ? AND status = 'awaiting_project'
                 """,
                 (work_dir, new_idea, _now(), job_id),
             )
+            if cur.rowcount != 1:
+                return None
         return self.get(job_id)
 
     def cancel_awaiting_project(
@@ -348,14 +352,16 @@ class QueueDB:
         if not job or job.status != "awaiting_project":
             return None
         with self._connect() as conn:
-            conn.execute(
+            cur = conn.execute(
                 """
                 UPDATE jobs
                 SET status = 'rejected', last_output = ?, updated_at = ?
-                WHERE id = ?
+                WHERE id = ? AND status = 'awaiting_project'
                 """,
                 (reason, _now(), job_id),
             )
+            if cur.rowcount != 1:
+                return None
         return self.get(job_id)
 
     def mark_awaiting_approval(self, job_id: int, output: str) -> None:
@@ -433,6 +439,8 @@ class QueueDB:
             return None
 
         stages = PIPELINES.get(job.pipeline, STAGES)
+        if job.stage not in stages:
+            return None
         idx = stages.index(job.stage)
         if idx + 1 >= len(stages):
             next_stage = job.stage
@@ -442,14 +450,16 @@ class QueueDB:
             next_status = "queued"
 
         with self._connect() as conn:
-            conn.execute(
+            cur = conn.execute(
                 """
                 UPDATE jobs
                 SET stage = ?, status = ?, updated_at = ?
-                WHERE id = ?
+                WHERE id = ? AND status = 'awaiting_approval'
                 """,
                 (next_stage, next_status, _now(), job_id),
             )
+            if cur.rowcount != 1:
+                return None
         return self.get(job_id)
 
     def reject(self, job_id: int, reason: str = "") -> Job | None:
@@ -457,14 +467,16 @@ class QueueDB:
         if not job or job.status != "awaiting_approval":
             return None
         with self._connect() as conn:
-            conn.execute(
+            cur = conn.execute(
                 """
                 UPDATE jobs
                 SET status = 'rejected', last_output = ?, updated_at = ?
-                WHERE id = ?
+                WHERE id = ? AND status = 'awaiting_approval'
                 """,
                 (reason or job.last_output, _now(), job_id),
             )
+            if cur.rowcount != 1:
+                return None
         return self.get(job_id)
 
     def create_proposal(
@@ -514,34 +526,46 @@ class QueueDB:
         prop = self.get_proposal(proposal_id)
         if not prop or prop.status != "pending":
             return None
-        with self._connect() as conn:
-            conn.execute(
-                "UPDATE proposals SET status = 'approved', updated_at = ? WHERE id = ?",
-                (_now(), proposal_id),
-            )
         evidence_note = ""
         if prop.evidence_paths:
             refs = "\n".join(f"- {p}" for p in prop.evidence_paths)
             evidence_note = f"\n\nEvidence files (inspect these first):\n{refs}"
-        job = self.enqueue(
-            idea=f"[Proposal #{prop.id} | {prop.category}] {prop.title}: {prop.proposed_change}{evidence_note}",
-            work_dir=prop.project_dir,
-            stage="iterate",
-            pipeline="feature",
-        )
-        updated_prop = self.get_proposal(proposal_id)
-        assert updated_prop is not None
-        return updated_prop, job
+        idea = f"[Proposal #{prop.id} | {prop.category}] {prop.title}: {prop.proposed_change}{evidence_note}"
+        now = _now()
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE proposals SET status = 'approved', updated_at = ? WHERE id = ? AND status = 'pending'",
+                (now, proposal_id),
+            )
+            if cur.rowcount != 1:
+                return None
+            job_cur = conn.execute(
+                """
+                INSERT INTO jobs (
+                    idea, stage, status, work_dir, last_output,
+                    created_at, updated_at, pipeline, effort, thread_id, conversation_id
+                )
+                VALUES (?, 'iterate', 'queued', ?, '', ?, ?, 'feature', '', NULL, NULL)
+                """,
+                (idea.strip(), prop.project_dir, now, now),
+            )
+            job_id = int(job_cur.lastrowid)
+            prop_row = conn.execute("SELECT * FROM proposals WHERE id = ?", (proposal_id,)).fetchone()
+            job_row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        assert prop_row is not None and job_row is not None
+        return self._row_to_proposal(prop_row), self._row_to_job(job_row)
 
     def reject_proposal(self, proposal_id: int) -> Proposal | None:
         prop = self.get_proposal(proposal_id)
         if not prop or prop.status != "pending":
             return None
         with self._connect() as conn:
-            conn.execute(
-                "UPDATE proposals SET status = 'rejected', updated_at = ? WHERE id = ?",
+            cur = conn.execute(
+                "UPDATE proposals SET status = 'rejected', updated_at = ? WHERE id = ? AND status = 'pending'",
                 (_now(), proposal_id),
             )
+            if cur.rowcount != 1:
+                return None
         return self.get_proposal(proposal_id)
 
     def has_pending_proposal(self, project_dir: str) -> bool:

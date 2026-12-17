@@ -340,7 +340,7 @@ def cmd_reject(args: argparse.Namespace) -> int:
     qdb = db_mod.QueueDB(args.db)
     job = qdb.reject(args.job_id, args.reason)
     if job is None:
-        print(f"Job #{args.job_id} not found.", file=sys.stderr)
+        print(f"Job #{args.job_id} not found or not awaiting_approval.", file=sys.stderr)
         return 1
     if args.json:
         _emit(job, True)
@@ -424,53 +424,58 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--projects-root", type=Path, default=default_root, help="Root folder containing projects")
     ap.add_argument("--json", action="store_true", help="Print machine-readable JSON output")
 
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--db", type=Path, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    common.add_argument("--projects-root", type=Path, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    common.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+
     sub = ap.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("demo", help="Run a zero-config local walkthrough in a temporary workspace").set_defaults(func=cmd_demo)
-    sub.add_parser("status", help="Show queue counts and recent jobs").set_defaults(func=cmd_status)
+    sub.add_parser("demo", parents=[common], help="Run a zero-config local walkthrough in a temporary workspace").set_defaults(func=cmd_demo)
+    sub.add_parser("status", parents=[common], help="Show queue counts and recent jobs").set_defaults(func=cmd_status)
 
-    p_jobs = sub.add_parser("jobs", help="List jobs")
+    p_jobs = sub.add_parser("jobs", parents=[common], help="List jobs")
     p_jobs.add_argument("--status", default=None, help="Filter by job status")
     p_jobs.add_argument("--limit", type=int, default=20, help="Max jobs to show")
     p_jobs.set_defaults(func=cmd_jobs)
 
-    p_show = sub.add_parser("show", help="Show full details for a job")
+    p_show = sub.add_parser("show", parents=[common], help="Show full details for a job")
     p_show.add_argument("job_id", type=int)
     p_show.set_defaults(func=cmd_show)
 
-    p_props = sub.add_parser("proposals", help="List proposals")
+    p_props = sub.add_parser("proposals", parents=[common], help="List proposals")
     p_props.add_argument("--status", default=None, help="Filter by proposal status")
     p_props.add_argument("--limit", type=int, default=20, help="Max proposals to show")
     p_props.set_defaults(func=cmd_proposals)
 
-    p_route = sub.add_parser("route", help="Dry-run idea routing without queuing")
+    p_route = sub.add_parser("route", parents=[common], help="Dry-run idea routing without queuing")
     p_route.add_argument("idea", nargs="+", help="Idea text")
     p_route.set_defaults(func=cmd_route)
 
-    p_enq = sub.add_parser("enqueue", help="Route and enqueue an idea locally")
+    p_enq = sub.add_parser("enqueue", parents=[common], help="Route and enqueue an idea locally")
     p_enq.add_argument("idea", nargs="+", help="Idea text")
     p_enq.add_argument("--project", default=None, help="Explicit project folder name inside PROJECTS_ROOT")
     p_enq.add_argument("--pipeline", choices=("feature", "product"), default=None, help="Override pipeline mode")
     p_enq.set_defaults(func=cmd_enqueue)
 
-    p_app = sub.add_parser("approve", help="Approve an awaiting_approval job")
+    p_app = sub.add_parser("approve", parents=[common], help="Approve an awaiting_approval job")
     p_app.add_argument("job_id", type=int)
     p_app.set_defaults(func=cmd_approve)
 
-    p_rej = sub.add_parser("reject", help="Reject a job")
+    p_rej = sub.add_parser("reject", parents=[common], help="Reject a job")
     p_rej.add_argument("job_id", type=int)
     p_rej.add_argument("--reason", default="", help="Optional rejection reason")
     p_rej.set_defaults(func=cmd_reject)
 
-    p_ap = sub.add_parser("approve-proposal", help="Approve a pending proposal")
+    p_ap = sub.add_parser("approve-proposal", parents=[common], help="Approve a pending proposal")
     p_ap.add_argument("proposal_id", type=int)
     p_ap.set_defaults(func=cmd_approve_proposal)
 
-    p_rp = sub.add_parser("reject-proposal", help="Reject a pending proposal")
+    p_rp = sub.add_parser("reject-proposal", parents=[common], help="Reject a pending proposal")
     p_rp.add_argument("proposal_id", type=int)
     p_rp.set_defaults(func=cmd_reject_proposal)
 
-    sub.add_parser("doctor", help="Check .env, PROJECTS_ROOT, queue.db, and agent harness").set_defaults(func=cmd_doctor)
+    sub.add_parser("doctor", parents=[common], help="Check .env, PROJECTS_ROOT, queue.db, and agent harness").set_defaults(func=cmd_doctor)
     return ap
 
 

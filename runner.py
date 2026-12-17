@@ -395,9 +395,13 @@ def git_push_current_branch(work_dir: Path, remote_name: str = "origin") -> tupl
     if not remote_clean or remote_clean.startswith("-") or any(ch.isspace() for ch in remote_clean):
         return False, f"Invalid git remote name: {remote_name!r}"
     ok_branch, branch = _run_git(work_dir, "rev-parse", "--abbrev-ref", "HEAD")
-    branch_name = branch.strip() if ok_branch and branch.strip() else "HEAD"
+    branch_name = branch.strip() if ok_branch else ""
+    if not ok_branch or not branch_name or branch_name == "HEAD":
+        return False, "Cannot push from detached HEAD."
+    if branch_name.startswith("-"):
+        return False, f"Invalid git branch name: {branch_name!r}"
     ok_push, push_out = _run_git(
-        work_dir, "push", "-u", remote_clean, branch_name, timeout=30.0
+        work_dir, "push", "-u", "--", remote_clean, branch_name, timeout=30.0
     )
     return ok_push, push_out or ("Pushed." if ok_push else "git push failed")
 
@@ -743,13 +747,16 @@ async def run_stage(
         effort=job.effort,
     )
 
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        cwd=str(work_dir),
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        limit=10 * 1024 * 1024,
-    )
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            cwd=str(work_dir),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            limit=10 * 1024 * 1024,
+        )
+    except OSError as exc:
+        return False, str(exc), job.conversation_id or ""
 
     out_lines: list[str] = []
     err_lines: list[str] = []
@@ -875,13 +882,16 @@ async def scan_project_for_proposal(
     if not cmd:
         return ProposalScanResult()
 
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        cwd=str(project_dir),
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    stdout, stderr = await proc.communicate()
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            cwd=str(project_dir),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await proc.communicate()
+    except OSError as exc:
+        return ProposalScanResult(error=str(exc))
     out_text = stdout.decode("utf-8", errors="replace").strip()
     err_text = stderr.decode("utf-8", errors="replace").strip()
     combined = "\n".join(part for part in (out_text, err_text) if part)

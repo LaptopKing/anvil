@@ -54,13 +54,30 @@ def slugify_project_name(text: str, max_len: int = 40) -> str:
     return slug[:max_len].strip("-") or "anvil-idea"
 
 
+def _is_contained_dir(candidate: Path, root_resolved: Path) -> bool:
+    if not candidate.is_dir():
+        return False
+    try:
+        resolved = candidate.resolve()
+    except OSError:
+        return False
+    if resolved == root_resolved:
+        return False
+    try:
+        resolved.relative_to(root_resolved)
+    except ValueError:
+        return False
+    return True
+
+
 def list_project_summaries(projects_root: Path, limit: int = 25) -> list[tuple[str, str]]:
     """Return [(project_name, short_summary), ...] for non-hidden dirs in projects_root."""
     if not projects_root.is_dir():
         return []
+    root_resolved = projects_root.resolve()
     summaries: list[tuple[str, str]] = []
     for child in sorted(projects_root.iterdir()):
-        if not child.is_dir() or child.name.startswith("."):
+        if child.name.startswith(".") or not _is_contained_dir(child, root_resolved):
             continue
         snippet = ""
         for filename in SPEC_FILES:
@@ -192,6 +209,8 @@ def detect_idea_route(
             suggested_slug=slug,
         )
 
+    root_resolved = projects_root.resolve() if projects_root.is_dir() else projects_root
+
     if ":" in text:
         prefix, rest = text.split(":", 1)
         candidate_name = prefix.strip()
@@ -203,7 +222,7 @@ def detect_idea_route(
             and "\\" not in candidate_name
         ):
             candidate = projects_root / candidate_name
-            if candidate.is_dir():
+            if _is_contained_dir(candidate, root_resolved):
                 task = rest.strip() or text
                 return IdeaRoute(
                     pipeline=explicit_pipeline or "feature",
@@ -213,7 +232,7 @@ def detect_idea_route(
                     effort=effort,
                     suggested_slug=candidate_name,
                 )
-            if re.fullmatch(r"[a-zA-Z0-9._-]+", candidate_name):
+            if not candidate.is_symlink() and re.fullmatch(r"[a-zA-Z0-9._-]+", candidate_name):
                 task = rest.strip() or text
                 slug = slugify_project_name(candidate_name)
                 return IdeaRoute(
@@ -237,7 +256,7 @@ def detect_idea_route(
 
         scored: list[tuple[int, Path]] = []
         for child in sorted(projects_root.iterdir()):
-            if not child.is_dir() or child.name.startswith("."):
+            if child.name.startswith(".") or not _is_contained_dir(child, root_resolved):
                 continue
             name_tokens = _tokenize(child.name.replace("-", " ").replace("_", " "))
             spec_tokens = _tokenize(_read_project_fingerprint(child))

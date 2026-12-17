@@ -241,6 +241,22 @@ class TestQueueDB(unittest.TestCase):
             db.set_state("quota_backoff_until", None)
             self.assertIsNone(db.get_state("quota_backoff_until"))
 
+    def test_atomic_proposal_approval_and_unknown_stage_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = QueueDB(Path(tmp) / "queue.db")
+            prop = db.create_proposal("/tmp/app", "Fix bug", "Why", "Change")
+            first = db.approve_proposal(prop.id)
+            self.assertIsNotNone(first)
+            second = db.approve_proposal(prop.id)
+            self.assertIsNone(second)
+            self.assertEqual(len(db.list_jobs(limit=10)), 1)
+
+            job = db.enqueue("Test", "/tmp/app")
+            db.mark_awaiting_approval(job.id, "done")
+            with db._connect() as conn:
+                conn.execute("UPDATE jobs SET stage = 'unknown_stage' WHERE id = ?", (job.id,))
+            self.assertIsNone(db.approve(job.id))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -106,6 +106,21 @@ class TestIdeaRouter(unittest.TestCase):
                 self.assertIsNone(route.project_dir)
                 self.assertTrue(route.needs_confirmation)
 
+    def test_blocks_symlink_escape_from_projects_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "projects"
+            root.mkdir()
+            external = base / "outside"
+            external.mkdir()
+            (external / "README.md").write_text("# Outside\nSecret repo.\n", encoding="utf-8")
+            (root / "escape").symlink_to(external, target_is_directory=True)
+
+            self.assertEqual(list_project_summaries(root), [])
+            route = detect_idea_route("escape: Fix bug", root, use_cephalo=False)
+            self.assertIsNone(route.project_dir)
+            self.assertTrue(route.needs_confirmation)
+
 
 if __name__ == "__main__":
     unittest.main()
