@@ -832,6 +832,7 @@ async def scan_project_for_proposal(
     project_dir: Path,
     recent_titles: list[str] | None = None,
     deep: bool = False,
+    timeout_s: float | None = None,
 ) -> ProposalScanResult:
     """Inspect a project read-only and return one concrete bugfix or growth proposal."""
     if not project_dir.is_dir():
@@ -886,6 +887,8 @@ async def scan_project_for_proposal(
     if not cmd:
         return ProposalScanResult()
 
+    effective_timeout = timeout_s if timeout_s is not None else (660.0 if deep else 180.0)
+
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -893,7 +896,14 @@ async def scan_project_for_proposal(
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        stdout, stderr = await proc.communicate()
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=effective_timeout)
+    except asyncio.TimeoutError:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        await proc.wait()
+        return ProposalScanResult(error=f"Proposal scan timed out after {int(effective_timeout)}s.")
     except OSError as exc:
         return ProposalScanResult(error=str(exc))
     out_text = stdout.decode("utf-8", errors="replace").strip()
@@ -974,6 +984,7 @@ async def classify_idea_project(
             proc.kill()
         except ProcessLookupError:
             pass
+        await proc.wait()
         return RouteCheckResult(error=f"Route check timed out after {int(timeout_s)}s.")
     except OSError as exc:
         return RouteCheckResult(error=str(exc))

@@ -263,6 +263,25 @@ class TestRunner(unittest.TestCase):
                 self.assertIsNone(res.proposal)
                 self.assertTrue(bool(res.error))
 
+    def test_scan_project_for_proposal_times_out_hung_subprocess(self) -> None:
+        import asyncio
+        import os
+        from runner import scan_project_for_proposal
+        with tempfile.TemporaryDirectory() as tmp:
+            project_dir = Path(tmp) / "proj"
+            project_dir.mkdir()
+            with patch.dict(
+                os.environ,
+                {
+                    "AGENT_HARNESS": "custom",
+                    "AGENT_PROPOSAL_CMD": "python3 -c 'import time; time.sleep(5)'",
+                },
+                clear=False,
+            ):
+                res = asyncio.run(scan_project_for_proposal(project_dir, timeout_s=0.1))
+                self.assertIsNone(res.proposal)
+                self.assertIn("timed out", (res.error or "").lower())
+
 
 if __name__ == "__main__":
     unittest.main()

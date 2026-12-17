@@ -122,11 +122,12 @@ def _read_project_fingerprint(project_dir: Path) -> str:
 
 def _cephalo_project_hints(query: str, projects_root: Path) -> dict[Path, int]:
     """Query Cephalo if installed and map mentioned project paths to boost scores."""
-    if not shutil.which("cephalo"):
+    clean_query = query.lstrip("-").strip()[:160]
+    if not clean_query or not shutil.which("cephalo"):
         return {}
     try:
         proc = subprocess.run(
-            ["cephalo", "search", query[:160], "--json"],
+            ["cephalo", "search", clean_query, "--json"],
             capture_output=True,
             text=True,
             timeout=2.0,

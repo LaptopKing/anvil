@@ -121,6 +121,24 @@ class TestIdeaRouter(unittest.TestCase):
             self.assertIsNone(route.project_dir)
             self.assertTrue(route.needs_confirmation)
 
+    def test_cephalo_project_hints_strips_leading_dashes(self) -> None:
+        from unittest.mock import patch
+        import router as router_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch("router.shutil.which", return_value="/usr/bin/cephalo"), patch(
+                "router.subprocess.run"
+            ) as mock_run:
+                self.assertEqual(router_mod._cephalo_project_hints("---", root), {})
+                mock_run.assert_not_called()
+
+                mock_run.return_value.returncode = 0
+                mock_run.return_value.stdout = '{"results": []}'
+                router_mod._cephalo_project_hints("--fix billing-api", root)
+                called_cmd = mock_run.call_args[0][0]
+                self.assertEqual(called_cmd[2], "fix billing-api")
+
 
 if __name__ == "__main__":
     unittest.main()
