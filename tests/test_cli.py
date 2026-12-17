@@ -132,6 +132,25 @@ class TestAnvilCLI(unittest.TestCase):
             self.assertTrue(doc["projects_root_exists"])
             self.assertIn("db_counts", doc)
 
+    def test_empty_idea_and_non_positive_limit_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "queue.db"
+            root = Path(tmp) / "projects"
+            root.mkdir()
+
+            code, _, err = self._run_cli(["--db", str(db_path), "--projects-root", str(root), "route", "   "])
+            self.assertEqual(code, 1)
+            self.assertIn("Idea text cannot be empty", err)
+
+            code, _, err = self._run_cli(["--db", str(db_path), "--projects-root", str(root), "enqueue", "   "])
+            self.assertEqual(code, 1)
+            self.assertIn("Idea text cannot be empty", err)
+            self.assertEqual(QueueDB(db_path).list_jobs(limit=10), [])
+
+            code, _, err = self._run_cli(["--db", str(db_path), "jobs", "--limit", "0"])
+            self.assertEqual(code, 1)
+            self.assertIn("--limit must be a positive integer", err)
+
 
 if __name__ == "__main__":
     unittest.main()

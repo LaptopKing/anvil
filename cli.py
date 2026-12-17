@@ -218,6 +218,9 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 def cmd_jobs(args: argparse.Namespace) -> int:
+    if args.limit <= 0:
+        print("--limit must be a positive integer.", file=sys.stderr)
+        return 1
     qdb = db_mod.QueueDB(args.db)
     jobs = qdb.list_jobs(status=args.status, limit=args.limit)
     if args.json:
@@ -248,6 +251,9 @@ def cmd_show(args: argparse.Namespace) -> int:
 
 
 def cmd_proposals(args: argparse.Namespace) -> int:
+    if args.limit <= 0:
+        print("--limit must be a positive integer.", file=sys.stderr)
+        return 1
     qdb = db_mod.QueueDB(args.db)
     props = qdb.list_proposals(status=args.status, limit=args.limit)
     if args.json:
@@ -266,6 +272,9 @@ def cmd_proposals(args: argparse.Namespace) -> int:
 
 def cmd_route(args: argparse.Namespace) -> int:
     idea = " ".join(args.idea).strip()
+    if not idea:
+        print("Idea text cannot be empty.", file=sys.stderr)
+        return 1
     route = router_mod.detect_idea_route(idea, args.projects_root, use_cephalo=False)
     if args.json:
         _emit(route, True)
@@ -281,6 +290,9 @@ def cmd_route(args: argparse.Namespace) -> int:
 
 def cmd_enqueue(args: argparse.Namespace) -> int:
     idea = " ".join(args.idea).strip()
+    if not idea:
+        print("Idea text cannot be empty.", file=sys.stderr)
+        return 1
     qdb = db_mod.QueueDB(args.db)
     route = router_mod.detect_idea_route(idea, args.projects_root, use_cephalo=False)
     pipeline = args.pipeline or route.pipeline

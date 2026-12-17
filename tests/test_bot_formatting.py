@@ -4,7 +4,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import discord
+try:
+    import discord
+except ModuleNotFoundError as exc:
+    raise unittest.SkipTest("discord.py not installed (run with .venv/bin/python)") from exc
 
 # Provide dummy env vars before importing bot module-level config
 os.environ.setdefault("DISCORD_BOT_TOKEN", "test-token")
