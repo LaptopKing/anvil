@@ -707,6 +707,115 @@ class TestSelfHealingRunner(unittest.IsolatedAsyncioTestCase):
                 mock_bot._finalize_project_assignment.assert_not_called()
                 self.assertEqual(interaction.response.send_message.await_count, 2)
 
+    def test_select_scan_targets_rejects_traversal_and_resolves_case_insensitive(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".git").mkdir()
+            (root / "MyApp").mkdir()
+            (root / "MyApp" / "main.py").write_text("print('hi')\n", encoding="utf-8")
+
+            bot = MagicMock(spec=AnvilBot)
+            bot._resolve_existing_project_dir = AnvilBot._resolve_existing_project_dir
+
+            with patch.object(bot_mod, "PROJECTS_ROOT", root):
+                for bad in ("..", "/etc", ".git"):
+                    targets, skipped = AnvilBot._select_scan_targets(bot, target_project=bad)
+                    self.assertEqual(targets, [])
+                    self.assertEqual(skipped, 0)
+
+                targets, skipped = AnvilBot._select_scan_targets(bot, target_project="myapp")
+                self.assertEqual(len(targets), 1)
+                self.assertEqual(targets[0][0], root / "MyApp")
+                self.assertEqual(skipped, 0)
+
+    async def test_finalize_project_assignment_blocks_inbox_traversal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inbox = root / ".anvil-inbox" / "101"
+            inbox.mkdir(parents=True)
+            staged_ok = inbox / "ok.png"
+            staged_ok.write_bytes(b"png")
+            secret = root / "secret.txt"
+            secret.write_text("do-not-move", encoding="utf-8")
+            proj = root / "app"
+            proj.mkdir()
+
+            db = QueueDB(root / "queue.db")
+            trav_path = f"{root / '.anvil-inbox'}/101/../../secret.txt"
+            job = db.enqueue(
+                idea=f"Fix bug\n\nAttached images:\n- {staged_ok}\n- {trav_path}",
+                work_dir="",
+                status="awaiting_project",
+            )
+
+            bot = MagicMock()
+            bot.db = db
+            bot.sync_progress = AsyncMock()
+            bot._schedule_dispatch = MagicMock()
+
+            with patch.object(bot_mod, "PROJECTS_ROOT", root):
+                updated = await AnvilBot._finalize_project_assignment(
+                    bot, job.id, proj, is_new=False
+                )
+
+            assert updated is not None
+            self.assertTrue(secret.is_file())
+            self.assertFalse((proj / ".anvil-attachments" / "secret.txt").exists())
+            self.assertTrue((proj / ".anvil-attachments" / "ok.png").is_file())
+            self.assertIn(str(proj / ".anvil-attachments" / "ok.png"), updated.idea)
+
+    async def test_on_message_route_classifier_rejects_traversal_project(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "realproj").mkdir()
+            db = QueueDB(root / "queue.db")
+
+            bot = MagicMock(spec=AnvilBot)
+            bot.db = db
+            bot._resolve_existing_project_dir = AnvilBot._resolve_existing_project_dir
+            bot._save_attachments = AsyncMock(return_value=[])
+            bot._build_idea_with_attachments = AnvilBot._build_idea_with_attachments
+            bot.sync_progress = AsyncMock()
+
+            message = MagicMock()
+            message.id = 555
+            message.author = MagicMock(bot=False, id=1)
+            message.content = "Fix the login button"
+            message.attachments = []
+            message.channel = MagicMock()
+            message.channel.id = 100
+            typing_cm = MagicMock()
+            typing_cm.__aenter__ = AsyncMock(return_value=None)
+            typing_cm.__aexit__ = AsyncMock(return_value=None)
+            message.channel.typing.return_value = typing_cm
+            thread = MagicMock(id=900)
+            thread.send = AsyncMock()
+            message.create_thread = AsyncMock(return_value=thread)
+            message.reply = AsyncMock()
+
+            bad_check = MagicMock(
+                error="",
+                is_new_project=False,
+                confidence="high",
+                project="..",
+                suggested_name="login-fix",
+                reason="matched",
+            )
+
+            with (
+                patch.object(bot_mod, "PROJECTS_ROOT", root),
+                patch.object(bot_mod, "IDEAS_CHANNEL_ID", 100),
+                patch.object(bot_mod, "PROPOSALS_CHANNEL_ID", 200),
+                patch.object(bot_mod, "OWNER_USER_ID", None),
+                patch.object(bot_mod, "classify_idea_project", AsyncMock(return_value=bad_check)),
+            ):
+                await AnvilBot.on_message(bot, message)
+
+            job = db.get(1)
+            assert job is not None
+            self.assertEqual(job.status, "awaiting_project")
+            self.assertEqual(job.work_dir, "")
+
 
 if __name__ == "__main__":
     unittest.main()

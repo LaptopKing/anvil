@@ -1310,16 +1310,20 @@ class AnvilBot(discord.Client):
                     PROJECTS_ROOT,
                     summaries,
                 )
+            resolved_check_dir = (
+                self._resolve_existing_project_dir(check.project)
+                if check.project
+                else None
+            )
             if (
                 not check.error
                 and not check.is_new_project
                 and check.confidence == "high"
-                and check.project
-                and (PROJECTS_ROOT / check.project).is_dir()
+                and resolved_check_dir is not None
             ):
-                chosen_dir = PROJECTS_ROOT / check.project
+                chosen_dir = resolved_check_dir
                 needs_confirmation = False
-                route_reason = f"route check matched `{check.project}` ({check.reason})"
+                route_reason = f"route check matched `{resolved_check_dir.name}` ({check.reason})"
             else:
                 needs_confirmation = True
                 if check.suggested_name:
@@ -1329,8 +1333,8 @@ class AnvilBot(discord.Client):
                 elif check.error:
                     route_reason = f"{route.reason} (route check unavailable: {_clip_inline(check.error, 80)})"
                 preferred: list[str] = []
-                if check.project and (PROJECTS_ROOT / check.project).is_dir():
-                    preferred.append(check.project)
+                if resolved_check_dir is not None:
+                    preferred.append(resolved_check_dir.name)
                 if route.project_dir is not None and route.project_dir.name not in preferred:
                     preferred.append(route.project_dir.name)
                 for name, _ in summaries:
@@ -1465,17 +1469,27 @@ class AnvilBot(discord.Client):
         if is_new:
             chosen_dir.mkdir(parents=True, exist_ok=True)
         updated_idea = job.idea
-        inbox_marker = str(PROJECTS_ROOT / ".anvil-inbox")
+        inbox_dir = PROJECTS_ROOT / ".anvil-inbox"
+        inbox_marker = str(inbox_dir)
         if inbox_marker in updated_idea:
+            inbox_root = inbox_dir.resolve()
             dest_att_dir = chosen_dir / ".anvil-attachments"
-            dest_att_dir.mkdir(parents=True, exist_ok=True)
             new_lines: list[str] = []
             for line in updated_idea.splitlines():
                 if line.startswith("- ") and inbox_marker in line:
                     src = Path(line[2:].strip())
-                    if src.is_file():
-                        dest = dest_att_dir / src.name
-                        shutil.move(str(src), str(dest))
+                    try:
+                        resolved_src = src.resolve()
+                    except OSError:
+                        resolved_src = None
+                    if (
+                        resolved_src is not None
+                        and inbox_root in resolved_src.parents
+                        and resolved_src.is_file()
+                    ):
+                        dest_att_dir.mkdir(parents=True, exist_ok=True)
+                        dest = dest_att_dir / resolved_src.name
+                        shutil.move(str(resolved_src), str(dest))
                         new_lines.append(f"- {dest}")
                         continue
                 new_lines.append(line)
@@ -1823,8 +1837,8 @@ class AnvilBot(discord.Client):
             return [], 0
 
         if target_project:
-            candidate = PROJECTS_ROOT / target_project
-            if not candidate.is_dir():
+            candidate = self._resolve_existing_project_dir(target_project)
+            if candidate is None:
                 return [], 0
             return [(candidate, compute_project_fingerprint(candidate))], 0
 
