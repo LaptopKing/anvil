@@ -13,6 +13,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import db as db_mod
@@ -379,24 +380,21 @@ def cmd_reject_proposal(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_run(args: argparse.Namespace) -> int:
-    qdb = db_mod.QueueDB(args.db)
-    job = qdb.get(args.job_id)
-    if job is None:
-        print(f"Job #{args.job_id} not found.", file=sys.stderr)
-        return 1
+def _execute_job_stage(
+    qdb: db_mod.QueueDB,
+    job: db_mod.Job,
+    *,
+    harness: str,
+    custom_cmd: str,
+    dry_run: bool,
+    auto_approve: bool,
+    as_json: bool,
+    already_claimed: bool = False,
+) -> int:
     if not job.work_dir:
-        print(f"Job #{args.job_id} has no assigned project directory (status={job.status}).", file=sys.stderr)
+        print(f"Job #{job.id} has no assigned project directory (status={job.status}).", file=sys.stderr)
         return 1
 
-    env_vals = _load_dotenv(Path(__file__).resolve().parent / ".env")
-    harness = (
-        args.harness
-        or os.getenv("AGENT_HARNESS")
-        or env_vals.get("AGENT_HARNESS")
-        or "agy"
-    )
-    custom_cmd = os.getenv("AGENT_CMD") or env_vals.get("AGENT_CMD") or ""
     work_dir = Path(job.work_dir)
     prompt = runner_mod.build_stage_prompt(job)
 
@@ -413,8 +411,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         print(str(exc), file=sys.stderr)
         return 1
 
-    if args.dry_run:
-        if args.json:
+    if dry_run:
+        if as_json:
             _emit(
                 {
                     "job_id": job.id,
@@ -429,7 +427,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             print(shlex.join(cmd))
         return 0
 
-    claimed = qdb.claim_job(job.id)
+    claimed = job if already_claimed else qdb.claim_job(job.id)
     if claimed is None:
         print(f"Job #{job.id} is not queued (status={job.status}).", file=sys.stderr)
         return 1
@@ -465,11 +463,11 @@ def cmd_run(args: argparse.Namespace) -> int:
                         captured_conv_id = conv_id
                     if final_text:
                         final_stream_text = final_text
-                        if not args.json:
+                        if not as_json:
                             print(final_text, flush=True)
-                    elif live_status and not args.json:
+                    elif live_status and not as_json:
                         print(live_status, flush=True)
-                elif not args.json:
+                elif not as_json:
                     print(line, flush=True)
 
         proc.wait()
@@ -490,17 +488,134 @@ def cmd_run(args: argparse.Namespace) -> int:
     if proc.returncode != 0:
         err_msg = out_text or f"{cmd[0]} exited with code {proc.returncode}"
         qdb.mark_failed(claimed.id, err_msg)
-        if args.json:
+        if as_json:
             _emit(qdb.get(claimed.id), True)
         else:
             print(f"Job #{claimed.id} failed (exit={proc.returncode}).", file=sys.stderr)
         return proc.returncode or 1
 
     qdb.mark_awaiting_approval(claimed.id, out_text or "(no output)")
-    if args.json:
+    if auto_approve:
+        approved = qdb.approve(claimed.id)
+        if as_json:
+            _emit(approved or qdb.get(claimed.id), True)
+        elif approved is not None:
+            print(f"Job #{claimed.id} stage '{claimed.stage}' finished -> auto-approved (status={approved.status}, stage={approved.stage})")
+        return 0
+
+    if as_json:
         _emit(qdb.get(claimed.id), True)
     else:
         print(f"Job #{claimed.id} stage '{claimed.stage}' finished -> awaiting_approval (run: python3 cli.py approve {claimed.id})")
+    return 0
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    if args.job_id is not None and args.job_id_flag is not None and args.job_id != args.job_id_flag:
+        print("Conflicting job IDs provided via positional argument and --job-id.", file=sys.stderr)
+        return 1
+    target_job_id = args.job_id if args.job_id is not None else args.job_id_flag
+
+    mode_count = int(target_job_id is not None) + int(bool(args.once)) + int(bool(args.watch))
+    if mode_count != 1:
+        print("Specify exactly one of <job_id>/--job-id, --once, or --watch.", file=sys.stderr)
+        return 1
+    if args.poll_interval <= 0:
+        print("--poll-interval must be > 0.", file=sys.stderr)
+        return 1
+    if args.max_jobs < 0:
+        print("--max-jobs must be >= 0.", file=sys.stderr)
+        return 1
+
+    qdb = db_mod.QueueDB(args.db)
+    env_vals = _load_dotenv(Path(__file__).resolve().parent / ".env")
+    harness = (
+        args.harness
+        or os.getenv("AGENT_HARNESS")
+        or env_vals.get("AGENT_HARNESS")
+        or "agy"
+    )
+    custom_cmd = os.getenv("AGENT_CMD") or env_vals.get("AGENT_CMD") or ""
+
+    if target_job_id is not None:
+        job = qdb.get(target_job_id)
+        if job is None:
+            print(f"Job #{target_job_id} not found.", file=sys.stderr)
+            return 1
+        return _execute_job_stage(
+            qdb,
+            job,
+            harness=harness,
+            custom_cmd=custom_cmd,
+            dry_run=args.dry_run,
+            auto_approve=args.auto_approve,
+            as_json=args.json,
+            already_claimed=False,
+        )
+
+    if args.once:
+        if args.dry_run:
+            queued = qdb.list_jobs(status="queued", limit=1)
+            if not queued:
+                if args.json:
+                    _emit({"ran": False, "job": None}, True)
+                else:
+                    print("No queued jobs.")
+                return 0
+            return _execute_job_stage(
+                qdb,
+                queued[0],
+                harness=harness,
+                custom_cmd=custom_cmd,
+                dry_run=True,
+                auto_approve=args.auto_approve,
+                as_json=args.json,
+                already_claimed=False,
+            )
+        claimed = qdb.claim_next_queued()
+        if claimed is None:
+            if args.json:
+                _emit({"ran": False, "job": None}, True)
+            else:
+                print("No queued jobs.")
+            return 0
+        return _execute_job_stage(
+            qdb,
+            claimed,
+            harness=harness,
+            custom_cmd=custom_cmd,
+            dry_run=False,
+            auto_approve=args.auto_approve,
+            as_json=args.json,
+            already_claimed=True,
+        )
+
+    if args.dry_run:
+        print("--dry-run cannot be combined with --watch.", file=sys.stderr)
+        return 1
+
+    executed = 0
+    while args.max_jobs == 0 or executed < args.max_jobs:
+        claimed = qdb.claim_next_queued()
+        if claimed is None:
+            try:
+                time.sleep(args.poll_interval)
+            except KeyboardInterrupt:
+                return 0
+            continue
+        rc = _execute_job_stage(
+            qdb,
+            claimed,
+            harness=harness,
+            custom_cmd=custom_cmd,
+            dry_run=False,
+            auto_approve=args.auto_approve,
+            as_json=args.json,
+            already_claimed=True,
+        )
+        executed += 1
+        if rc == 130:
+            return 130
     return 0
 
 
@@ -603,8 +718,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_rp.add_argument("proposal_id", type=int)
     p_rp.set_defaults(func=cmd_reject_proposal)
 
-    p_run = sub.add_parser("run", parents=[common], help="Execute a queued job's current stage locally")
-    p_run.add_argument("job_id", type=int)
+    p_run = sub.add_parser("run", aliases=["worker"], parents=[common], help="Execute queued jobs locally without Discord")
+    p_run.add_argument("job_id", nargs="?", type=int, default=None, help="Specific queued job ID to execute")
+    p_run.add_argument("--job-id", dest="job_id_flag", type=int, default=None, help="Specific queued job ID to execute")
+    p_run.add_argument("--once", action="store_true", help="Claim and execute the next queued job, then exit")
+    p_run.add_argument("--watch", action="store_true", help="Continuously poll and execute queued jobs until interrupted")
+    p_run.add_argument("--poll-interval", type=float, default=2.0, help="Seconds between queue polls in --watch mode")
+    p_run.add_argument("--max-jobs", type=int, default=0, help="Max job stages to run in --watch mode (0 = unlimited)")
+    p_run.add_argument("--auto-approve", action="store_true", help="Automatically approve each succeeded stage to advance or complete the job")
     p_run.add_argument("--harness", default=None, help="Override AGENT_HARNESS (agy, claude, codex, custom)")
     p_run.add_argument("--dry-run", action="store_true", help="Print the resolved command without running or modifying the queue")
     p_run.set_defaults(func=cmd_run)

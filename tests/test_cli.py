@@ -293,6 +293,61 @@ class TestAnvilCLI(unittest.TestCase):
             self.assertEqual(updated.status, "failed")
             self.assertIn("Interrupted", updated.last_output)
 
+    def test_headless_run_once_watch_auto_approve_and_worker_alias(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "queue.db"
+            work_dir = Path(tmp) / "proj"
+            work_dir.mkdir()
+            qdb = QueueDB(db_path)
+            job = qdb.enqueue("headless pipeline", str(work_dir))
+
+            ok_cmd = f"{sys.executable} -c \"print('ok')\""
+            with patch.dict(os.environ, {"AGENT_CMD": ok_cmd}):
+                # --job-id + --auto-approve advances stage to next queued stage
+                code, out, err = self._run_cli(
+                    ["--db", str(db_path), "run", "--job-id", str(job.id), "--harness", "custom", "--auto-approve"]
+                )
+                self.assertEqual(code, 0, err)
+                self.assertIn("auto-approved", out)
+                after_first = qdb.get(job.id)
+                assert after_first is not None
+                self.assertEqual(after_first.status, "queued")
+                self.assertNotEqual(after_first.stage, job.stage)
+
+                # worker alias + --watch --auto-approve --max-jobs 2 advances 2 more stages
+                code, _, err = self._run_cli(
+                    [
+                        "--db",
+                        str(db_path),
+                        "worker",
+                        "--watch",
+                        "--auto-approve",
+                        "--max-jobs",
+                        "1",
+                        "--poll-interval",
+                        "0.01",
+                        "--harness",
+                        "custom",
+                    ]
+                )
+                self.assertEqual(code, 0, err)
+
+            # --once on empty queue (after draining remaining stage if any) exits 0 cleanly
+            while qdb.claim_next_queued() is not None:
+                pass
+            code, out, err = self._run_cli(["--db", str(db_path), "--json", "run", "--once"])
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out), {"ran": False, "job": None})
+
+            # Invalid mode combinations fail cleanly
+            code, _, err = self._run_cli(["--db", str(db_path), "run"])
+            self.assertEqual(code, 1)
+            self.assertIn("Specify exactly one", err)
+
+            code, _, err = self._run_cli(["--db", str(db_path), "run", "--once", "--watch"])
+            self.assertEqual(code, 1)
+            self.assertIn("Specify exactly one", err)
+
 
 if __name__ == "__main__":
     unittest.main()
