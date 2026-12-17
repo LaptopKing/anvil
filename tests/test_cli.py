@@ -1,9 +1,12 @@
 import contextlib
 import io
 import json
+import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import cli
 from db import QueueDB
@@ -172,6 +175,60 @@ class TestAnvilCLI(unittest.TestCase):
             code, _, err = self._run_cli(["reject", str(job.id), "--db", str(db_path)])
             self.assertEqual(code, 1)
             self.assertIn("not awaiting_approval", err)
+
+    def test_run_dry_run_success_failure_and_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "queue.db"
+            work_dir = Path(tmp) / "projects" / "app"
+            work_dir.mkdir(parents=True)
+            qdb = QueueDB(db_path)
+            job = qdb.enqueue("add healthcheck", str(work_dir))
+
+            code, out, err = self._run_cli(
+                ["--db", str(db_path), "--json", "run", str(job.id), "--harness", "claude", "--dry-run"]
+            )
+            self.assertEqual(code, 0, err)
+            dry = json.loads(out)
+            self.assertEqual(dry["harness"], "claude")
+            self.assertEqual(dry["command"][0], "claude")
+            self.assertEqual(qdb.get(job.id).status, "queued")  # type: ignore[union-attr]
+
+            ok_cmd = f"{sys.executable} -c \"print('stage complete')\""
+            with patch.dict(os.environ, {"AGENT_CMD": ok_cmd}):
+                code, out, err = self._run_cli(
+                    ["--db", str(db_path), "run", str(job.id), "--harness", "custom"]
+                )
+            self.assertEqual(code, 0, err)
+            self.assertIn("stage complete", out)
+            self.assertIn("awaiting_approval", out)
+            updated = qdb.get(job.id)
+            assert updated is not None
+            self.assertEqual(updated.status, "awaiting_approval")
+            self.assertIn("stage complete", updated.last_output)
+
+            # Re-running a non-queued job fails cleanly
+            code, _, err = self._run_cli(["--db", str(db_path), "run", str(job.id)])
+            self.assertEqual(code, 1)
+            self.assertIn("not queued", err)
+
+            # Missing job fails cleanly
+            code, _, err = self._run_cli(["--db", str(db_path), "run", "9999"])
+            self.assertEqual(code, 1)
+            self.assertIn("not found", err)
+
+            # Failing custom command marks job as failed
+            bad_job = qdb.enqueue("broken task", str(work_dir))
+            fail_cmd = f"{sys.executable} -c \"import sys; print('boom'); sys.exit(2)\""
+            with patch.dict(os.environ, {"AGENT_CMD": fail_cmd}):
+                code, out, err = self._run_cli(
+                    ["--db", str(db_path), "run", str(bad_job.id), "--harness", "custom"]
+                )
+            self.assertEqual(code, 2)
+            self.assertIn("boom", out)
+            failed = qdb.get(bad_job.id)
+            assert failed is not None
+            self.assertEqual(failed.status, "failed")
+            self.assertIn("boom", failed.last_output)
 
 
 if __name__ == "__main__":

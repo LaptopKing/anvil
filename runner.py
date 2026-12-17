@@ -700,6 +700,34 @@ def parse_stream_json_line(line: str) -> tuple[str | None, str | None, str | Non
     return conv_id, live_status, final_text
 
 
+def build_stage_prompt(job: Job, recovery_note: str = "") -> str:
+    """Build the stage prompt for a job, handling recovery and follow-up modes."""
+    hang_guard = (
+        "Never run unbounded commands that can stall (for example, pass `-nostdin` and "
+        "an explicit timeout like `timeout 180s` to `ffmpeg` or render scripts, and inspect "
+        "logs immediately if progress stalls)."
+    )
+    if recovery_note.strip():
+        return (
+            "SELF-HEAL RECOVERY: The previous attempt failed or timed out.\n"
+            f"Error details:\n{recovery_note.strip()}\n\n"
+            "Diagnose why the previous command/script stalled or failed (inspect any referenced "
+            "log or script), fix the root cause, verify it completes cleanly, and finish the "
+            f"original task:\n{job.idea}\n\n{hang_guard}\n{STYLE_GUARD}"
+        )
+    if bool(job.conversation_id):
+        return (
+            f"Follow-up request from the user:\n{job.idea}\n\n"
+            f"{hang_guard}\n{STYLE_GUARD}"
+        )
+    prompt_key = (
+        "build_product"
+        if (job.stage == "build" and job.pipeline == "product")
+        else job.stage
+    )
+    return f"{STAGE_PROMPTS[prompt_key].format(idea=job.idea)}\n{hang_guard}"
+
+
 async def run_stage(
     job: Job,
     on_progress: Callable[[float, str], Awaitable[None]] | None = None,
@@ -710,31 +738,7 @@ async def run_stage(
     work_dir = Path(job.work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
 
-    hang_guard = (
-        "Never run unbounded commands that can stall (for example, pass `-nostdin` and "
-        "an explicit timeout like `timeout 180s` to `ffmpeg` or render scripts, and inspect "
-        "logs immediately if progress stalls)."
-    )
-    if recovery_note.strip():
-        prompt = (
-            "SELF-HEAL RECOVERY: The previous attempt failed or timed out.\n"
-            f"Error details:\n{recovery_note.strip()}\n\n"
-            "Diagnose why the previous command/script stalled or failed (inspect any referenced "
-            "log or script), fix the root cause, verify it completes cleanly, and finish the "
-            f"original task:\n{job.idea}\n\n{hang_guard}\n{STYLE_GUARD}"
-        )
-    elif bool(job.conversation_id):
-        prompt = (
-            f"Follow-up request from the user:\n{job.idea}\n\n"
-            f"{hang_guard}\n{STYLE_GUARD}"
-        )
-    else:
-        prompt_key = (
-            "build_product"
-            if (job.stage == "build" and job.pipeline == "product")
-            else job.stage
-        )
-        prompt = f"{STAGE_PROMPTS[prompt_key].format(idea=job.idea)}\n{hang_guard}"
+    prompt = build_stage_prompt(job, recovery_note=recovery_note)
 
     harness = os.environ.get("AGENT_HARNESS", "agy")
     custom_cmd = os.environ.get("AGENT_CMD", "")

@@ -7,7 +7,9 @@ import argparse
 import dataclasses
 import json
 import os
+import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -376,6 +378,120 @@ def cmd_reject_proposal(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_run(args: argparse.Namespace) -> int:
+    qdb = db_mod.QueueDB(args.db)
+    job = qdb.get(args.job_id)
+    if job is None:
+        print(f"Job #{args.job_id} not found.", file=sys.stderr)
+        return 1
+    if not job.work_dir:
+        print(f"Job #{args.job_id} has no assigned project directory (status={job.status}).", file=sys.stderr)
+        return 1
+
+    env_vals = _load_dotenv(Path(__file__).resolve().parent / ".env")
+    harness = (
+        args.harness
+        or os.getenv("AGENT_HARNESS")
+        or env_vals.get("AGENT_HARNESS")
+        or "agy"
+    )
+    custom_cmd = os.getenv("AGENT_CMD") or env_vals.get("AGENT_CMD") or ""
+    work_dir = Path(job.work_dir)
+    prompt = runner_mod.build_stage_prompt(job)
+
+    try:
+        cmd = runner_mod.build_stage_command(
+            harness,
+            prompt,
+            work_dir,
+            custom_cmd=custom_cmd,
+            conversation_id=job.conversation_id or "",
+            effort=job.effort,
+        )
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+    if args.dry_run:
+        if args.json:
+            _emit(
+                {
+                    "job_id": job.id,
+                    "stage": job.stage,
+                    "work_dir": str(work_dir),
+                    "harness": harness,
+                    "command": cmd,
+                },
+                True,
+            )
+        else:
+            print(shlex.join(cmd))
+        return 0
+
+    claimed = qdb.claim_job(job.id)
+    if claimed is None:
+        print(f"Job #{job.id} is not queued (status={job.status}).", file=sys.stderr)
+        return 1
+
+    work_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(work_dir),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+    except OSError as exc:
+        qdb.mark_failed(claimed.id, str(exc))
+        print(str(exc), file=sys.stderr)
+        return 1
+
+    out_lines: list[str] = []
+    captured_conv_id = claimed.conversation_id or ""
+    final_stream_text = ""
+    is_stream_json = "--output-format" in cmd and "stream-json" in cmd
+
+    if proc.stdout is not None:
+        for raw in proc.stdout:
+            line = raw.rstrip("\r\n")
+            out_lines.append(line)
+            if is_stream_json:
+                conv_id, live_status, final_text = runner_mod.parse_stream_json_line(line)
+                if conv_id:
+                    captured_conv_id = conv_id
+                if final_text:
+                    final_stream_text = final_text
+                    if not args.json:
+                        print(final_text, flush=True)
+                elif live_status and not args.json:
+                    print(live_status, flush=True)
+            elif not args.json:
+                print(line, flush=True)
+
+    proc.wait()
+    if captured_conv_id and captured_conv_id != (claimed.conversation_id or ""):
+        qdb.set_conversation_id(claimed.id, captured_conv_id)
+
+    out_text = final_stream_text or "\n".join(out_lines).strip()
+    if proc.returncode != 0:
+        err_msg = out_text or f"{cmd[0]} exited with code {proc.returncode}"
+        qdb.mark_failed(claimed.id, err_msg)
+        if args.json:
+            _emit(qdb.get(claimed.id), True)
+        else:
+            print(f"Job #{claimed.id} failed (exit={proc.returncode}).", file=sys.stderr)
+        return proc.returncode or 1
+
+    qdb.mark_awaiting_approval(claimed.id, out_text or "(no output)")
+    if args.json:
+        _emit(qdb.get(claimed.id), True)
+    else:
+        print(f"Job #{claimed.id} stage '{claimed.stage}' finished -> awaiting_approval (run: python3 cli.py approve {claimed.id})")
+    return 0
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     repo_dir = Path(__file__).resolve().parent
     env_path = repo_dir / ".env"
@@ -474,6 +590,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_rp = sub.add_parser("reject-proposal", parents=[common], help="Reject a pending proposal")
     p_rp.add_argument("proposal_id", type=int)
     p_rp.set_defaults(func=cmd_reject_proposal)
+
+    p_run = sub.add_parser("run", parents=[common], help="Execute a queued job's current stage locally")
+    p_run.add_argument("job_id", type=int)
+    p_run.add_argument("--harness", default=None, help="Override AGENT_HARNESS (agy, claude, codex, custom)")
+    p_run.add_argument("--dry-run", action="store_true", help="Print the resolved command without running or modifying the queue")
+    p_run.set_defaults(func=cmd_run)
 
     sub.add_parser("doctor", parents=[common], help="Check .env, PROJECTS_ROOT, queue.db, and agent harness").set_defaults(func=cmd_doctor)
     return ap

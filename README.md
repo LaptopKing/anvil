@@ -43,6 +43,7 @@ You can also inspect and manage your local queue directly from the terminal (`--
 | `python3 cli.py status` | Show queue counts and recent jobs |
 | `python3 cli.py route "<idea>"` | Dry-run project & pipeline auto-detection |
 | `python3 cli.py enqueue "<idea>"` | Route and enqueue an idea locally |
+| `python3 cli.py run <id>` | Execute a queued job's current stage locally |
 | `python3 cli.py approve <id>` | Approve a job awaiting stage approval |
 | `python3 cli.py proposals` | List autonomous improvement proposals |
 | `python3 cli.py doctor` | Check `.env`, `PROJECTS_ROOT`, `queue.db`, and agent CLI |

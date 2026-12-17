@@ -267,6 +267,19 @@ class QueueDB:
             ).fetchone()
         return self._row_to_job(updated)
 
+    def claim_job(self, job_id: int) -> Job | None:
+        """Atomically claim a specific queued job by ID."""
+        now = _now()
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE jobs SET status = 'running', updated_at = ? WHERE id = ? AND status = 'queued'",
+                (now, job_id),
+            )
+            if cur.rowcount != 1:
+                return None
+            updated = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        return self._row_to_job(updated)
+
     def latest_thread_conversation_id(self, thread_id: int) -> str | None:
         with self._connect() as conn:
             row = conn.execute(
