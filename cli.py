@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import math
 import os
 import shlex
 import shutil
@@ -392,7 +393,10 @@ def _execute_job_stage(
     already_claimed: bool = False,
 ) -> int:
     if not job.work_dir:
-        print(f"Job #{job.id} has no assigned project directory (status={job.status}).", file=sys.stderr)
+        msg = f"Job #{job.id} has no assigned project directory (status={job.status})."
+        if already_claimed:
+            qdb.mark_failed(job.id, msg)
+        print(msg, file=sys.stderr)
         return 1
 
     work_dir = Path(job.work_dir)
@@ -408,6 +412,8 @@ def _execute_job_stage(
             effort=job.effort,
         )
     except ValueError as exc:
+        if already_claimed:
+            qdb.mark_failed(job.id, str(exc))
         print(str(exc), file=sys.stderr)
         return 1
 
@@ -520,8 +526,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     if mode_count != 1:
         print("Specify exactly one of <job_id>/--job-id, --once, or --watch.", file=sys.stderr)
         return 1
-    if args.poll_interval <= 0:
-        print("--poll-interval must be > 0.", file=sys.stderr)
+    if not math.isfinite(args.poll_interval) or args.poll_interval <= 0:
+        print("--poll-interval must be a finite number > 0.", file=sys.stderr)
         return 1
     if args.max_jobs < 0:
         print("--max-jobs must be >= 0.", file=sys.stderr)

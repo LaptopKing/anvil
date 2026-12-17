@@ -348,6 +348,29 @@ class TestAnvilCLI(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("Specify exactly one", err)
 
+    def test_run_once_marks_claimed_job_failed_on_invalid_harness_and_rejects_nan_poll(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "queue.db"
+            work_dir = Path(tmp) / "projects" / "app"
+            work_dir.mkdir(parents=True)
+            qdb = QueueDB(db_path)
+            job = qdb.enqueue("test pre-spawn failure", str(work_dir))
+
+            code, _, err = self._run_cli(
+                ["--db", str(db_path), "run", "--once", "--harness", "invalid_harness"]
+            )
+            self.assertEqual(code, 1)
+            self.assertIn("Unsupported AGENT_HARNESS", err)
+            updated = qdb.get(job.id)
+            assert updated is not None
+            self.assertEqual(updated.status, "failed")
+
+            code, _, err = self._run_cli(
+                ["--db", str(db_path), "run", "--watch", "--poll-interval", "nan"]
+            )
+            self.assertEqual(code, 1)
+            self.assertIn("--poll-interval", err)
+
 
 if __name__ == "__main__":
     unittest.main()
