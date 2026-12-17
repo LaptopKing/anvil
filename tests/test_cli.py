@@ -230,6 +230,63 @@ class TestAnvilCLI(unittest.TestCase):
             self.assertEqual(failed.status, "failed")
             self.assertIn("boom", failed.last_output)
 
+            # Uncreatable work_dir (regular file at work_dir path) marks job failed cleanly
+            blocking_file = Path(tmp) / "not-a-dir"
+            blocking_file.write_text("x", encoding="utf-8")
+            blocked_job = qdb.enqueue("blocked workdir task", str(blocking_file))
+            with patch.dict(os.environ, {"AGENT_CMD": "echo hi"}):
+                code, _, err = self._run_cli(
+                    ["--db", str(db_path), "run", str(blocked_job.id), "--harness", "custom"]
+                )
+            self.assertEqual(code, 1)
+            blocked_after = qdb.get(blocked_job.id)
+            assert blocked_after is not None
+            self.assertEqual(blocked_after.status, "failed")
+
+    def test_cmd_run_handles_keyboard_interrupt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "queue.db"
+            work_dir = Path(tmp) / "proj"
+            work_dir.mkdir()
+            qdb = QueueDB(db_path)
+            job = qdb.enqueue("interruptible task", str(work_dir))
+
+            class FakeProc:
+                def __init__(self) -> None:
+                    self.terminated = False
+                    self.killed = False
+                    self.returncode = 0
+                    self.stdout = self._iter_lines()
+
+                def _iter_lines(self):
+                    yield "starting...\n"
+                    raise KeyboardInterrupt()
+
+                def terminate(self) -> None:
+                    self.terminated = True
+
+                def kill(self) -> None:
+                    self.killed = True
+
+                def wait(self, timeout=None) -> int:
+                    return 0
+
+            fake_proc = FakeProc()
+            with (
+                patch.dict(os.environ, {"AGENT_CMD": "echo hi"}),
+                patch("cli.subprocess.Popen", return_value=fake_proc),
+            ):
+                code, _, err = self._run_cli(
+                    ["--db", str(db_path), "run", str(job.id), "--harness", "custom"]
+                )
+            self.assertEqual(code, 130)
+            self.assertTrue(fake_proc.terminated)
+            self.assertIn("interrupted", err)
+            updated = qdb.get(job.id)
+            assert updated is not None
+            self.assertEqual(updated.status, "failed")
+            self.assertIn("Interrupted", updated.last_output)
+
 
 if __name__ == "__main__":
     unittest.main()

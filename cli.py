@@ -433,8 +433,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         print(f"Job #{job.id} is not queued (status={job.status}).", file=sys.stderr)
         return 1
 
-    work_dir.mkdir(parents=True, exist_ok=True)
     try:
+        work_dir.mkdir(parents=True, exist_ok=True)
         proc = subprocess.Popen(
             cmd,
             cwd=str(work_dir),
@@ -453,24 +453,35 @@ def cmd_run(args: argparse.Namespace) -> int:
     final_stream_text = ""
     is_stream_json = "--output-format" in cmd and "stream-json" in cmd
 
-    if proc.stdout is not None:
-        for raw in proc.stdout:
-            line = raw.rstrip("\r\n")
-            out_lines.append(line)
-            if is_stream_json:
-                conv_id, live_status, final_text = runner_mod.parse_stream_json_line(line)
-                if conv_id:
-                    captured_conv_id = conv_id
-                if final_text:
-                    final_stream_text = final_text
-                    if not args.json:
-                        print(final_text, flush=True)
-                elif live_status and not args.json:
-                    print(live_status, flush=True)
-            elif not args.json:
-                print(line, flush=True)
+    try:
+        if proc.stdout is not None:
+            for raw in proc.stdout:
+                line = raw.rstrip("\r\n")
+                out_lines.append(line)
+                if is_stream_json:
+                    conv_id, live_status, final_text = runner_mod.parse_stream_json_line(line)
+                    if conv_id:
+                        captured_conv_id = conv_id
+                    if final_text:
+                        final_stream_text = final_text
+                        if not args.json:
+                            print(final_text, flush=True)
+                    elif live_status and not args.json:
+                        print(live_status, flush=True)
+                elif not args.json:
+                    print(line, flush=True)
 
-    proc.wait()
+        proc.wait()
+    except KeyboardInterrupt:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        qdb.mark_failed(claimed.id, "Interrupted by user (SIGINT)")
+        print(f"Job #{claimed.id} interrupted.", file=sys.stderr)
+        return 130
     if captured_conv_id and captured_conv_id != (claimed.conversation_id or ""):
         qdb.set_conversation_id(claimed.id, captured_conv_id)
 
