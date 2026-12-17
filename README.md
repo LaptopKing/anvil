@@ -6,6 +6,47 @@
 
 A Discord bot and SQLite work queue for CLI coding agents (`agy`, `claude`, `codex`, or any custom command). You drop an idea into `#ideas`, track per-idea stages in `#progress`, watch logs in `#work-log`, approve each stage in `#approvals`, and review separate improvement proposals in `#proposals`.
 
+## Try It in 10 Seconds (No Discord Required)
+
+Run the zero-config local demo to see idea routing, stage progression, and proposal approval in a temporary workspace:
+
+```bash
+python3 cli.py demo
+```
+
+```text
+ANVIL DEMO · zero-config local walkthrough (temp workspace, no Discord needed)
+======================================================================================
+1. IDEA ROUTING (auto-detects project & pipeline)
+  • 'fix stripe webhook signature check in billing-api'
+    -> mode=feature  target=billing-api  (matched specs/memory for `billing-api` (score=11))
+  • '$ launch a paid team analytics add-on for web-dashboard'
+    -> mode=product  target=web-dashboard  (matched specs/memory for `web-dashboard` (score=11))
+  • 'build a brand new cli tool for database backups'
+    -> mode=feature  target=(confirm -> build-a-brand-new-cli-tool-for-database)  (no clear existing project match)
+
+2. QUEUE & STAGE APPROVAL
+  ID   STATUS             PROGRESS    STAGE    PROJECT            IDEA
+  ------------------------------------------------------------------------------------
+  #2   queued             [■■] 2/2    iterate  billing-api        [Proposal #1 | bugfix] Add idempotency …
+  #1   queued             [■■] 2/2    iterate  billing-api        fix stripe webhook signature check in b…
+
+3. AUTONOMOUS PROPOSAL -> ITERATE JOB
+  • Proposal #1 [bugfix] Add idempotency key check on invoice retry -> approved (queued Job #2)
+  • Counts: queued=2 awaiting_approval=0 done=0
+```
+
+You can also inspect and manage your local queue directly from the terminal (`--json` supported on all commands):
+
+| Command | What it does |
+| --- | --- |
+| `python3 cli.py status` | Show queue counts and recent jobs |
+| `python3 cli.py route "<idea>"` | Dry-run project & pipeline auto-detection |
+| `python3 cli.py enqueue "<idea>"` | Route and enqueue an idea locally |
+| `python3 cli.py approve <id>` | Approve a job awaiting stage approval |
+| `python3 cli.py proposals` | List autonomous improvement proposals |
+| `python3 cli.py doctor` | Check `.env`, `PROJECTS_ROOT`, `queue.db`, and agent CLI |
+
 ## Channels
 
 | Channel | What happens there |

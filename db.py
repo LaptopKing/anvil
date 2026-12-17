@@ -649,3 +649,27 @@ class QueueDB:
             if prop_row:
                 counts["pending_proposals"] = int(prop_row["cnt"])
         return counts
+
+    def list_jobs(self, status: str | None = None, limit: int = 20) -> list[Job]:
+        query = "SELECT * FROM jobs"
+        params: list[object] = []
+        if status:
+            query += " WHERE status = ?"
+            params.append(status)
+        query += " ORDER BY id DESC LIMIT ?"
+        params.append(max(1, int(limit)))
+        with self._connect() as conn:
+            rows = conn.execute(query, params).fetchall()
+        return [self._row_to_job(r) for r in rows]
+
+    def list_proposals(self, status: str | None = None, limit: int = 20) -> list[Proposal]:
+        query = "SELECT * FROM proposals"
+        params: list[object] = []
+        if status:
+            query += " WHERE status = ?"
+            params.append(status)
+        query += " ORDER BY id DESC LIMIT ?"
+        params.append(max(1, int(limit)))
+        with self._connect() as conn:
+            rows = conn.execute(query, params).fetchall()
+        return [self._row_to_proposal(r) for r in rows]
