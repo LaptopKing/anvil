@@ -139,6 +139,40 @@ class TestIdeaRouter(unittest.TestCase):
                 called_cmd = mock_run.call_args[0][0]
                 self.assertEqual(called_cmd[2], "fix billing-api")
 
+    def test_cephalo_project_hints_guards_missing_root_symlinks_and_bad_items(self) -> None:
+        from unittest.mock import patch
+        import router as router_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            missing = base / "does-not-exist"
+            self.assertEqual(router_mod._cephalo_project_hints("fix bug", missing), {})
+
+            root = base / "projects"
+            root.mkdir()
+            valid = root / "valid-app"
+            valid.mkdir()
+            hidden = root / ".hidden-app"
+            hidden.mkdir()
+            outside = base / "outside-app"
+            outside.mkdir()
+            escape = root / "escape-app"
+            escape.symlink_to(outside, target_is_directory=True)
+
+            payload = (
+                '{"results": ["not-a-dict", '
+                + '{"content": "'
+                + f"{valid} {hidden} {escape}"
+                + '"}]}'
+            )
+            with patch("router.shutil.which", return_value="/usr/bin/cephalo"), patch(
+                "router.subprocess.run"
+            ) as mock_run:
+                mock_run.return_value.returncode = 0
+                mock_run.return_value.stdout = payload
+                boosts = router_mod._cephalo_project_hints("fix bug", root)
+                self.assertEqual(boosts, {valid: 3})
+
 
 if __name__ == "__main__":
     unittest.main()

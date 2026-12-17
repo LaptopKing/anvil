@@ -123,7 +123,7 @@ def _read_project_fingerprint(project_dir: Path) -> str:
 def _cephalo_project_hints(query: str, projects_root: Path) -> dict[Path, int]:
     """Query Cephalo if installed and map mentioned project paths to boost scores."""
     clean_query = query.lstrip("-").strip()[:160]
-    if not clean_query or not shutil.which("cephalo"):
+    if not clean_query or not projects_root.is_dir() or not shutil.which("cephalo"):
         return {}
     try:
         proc = subprocess.run(
@@ -141,13 +141,24 @@ def _cephalo_project_hints(query: str, projects_root: Path) -> dict[Path, int]:
 
     boosts: dict[Path, int] = {}
     results = data.get("results", []) if isinstance(data, dict) else []
+    root_resolved = projects_root.resolve()
     root_str = str(projects_root)
+    try:
+        children = [
+            child
+            for child in projects_root.iterdir()
+            if not child.name.startswith(".") and _is_contained_dir(child, root_resolved)
+        ]
+    except OSError:
+        return {}
     for item in results:
+        if not isinstance(item, dict):
+            continue
         content = str(item.get("content", ""))
         if root_str not in content:
             continue
-        for child in projects_root.iterdir():
-            if child.is_dir() and str(child) in content:
+        for child in children:
+            if str(child) in content:
                 boosts[child] = boosts.get(child, 0) + 3
     return boosts
 

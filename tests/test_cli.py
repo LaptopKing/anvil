@@ -112,6 +112,12 @@ class TestAnvilCLI(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("Invalid project name", err)
 
+    def test_invalid_db_directory_returns_clean_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            code, _, err = self._run_cli(["--db", tmp, "status"])
+            self.assertEqual(code, 1)
+            self.assertIn("Error:", err)
+
     def test_proposals_and_doctor(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "queue.db"
